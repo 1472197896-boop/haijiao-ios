@@ -5,11 +5,13 @@ name: iOS Build (intel)
 # 只允许手动触发，避免和主 workflow 抢同一个 arm64 队列。
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
 
 jobs:
   build:
     name: Build unsigned ipa (intel)
-    runs-on: macos-13
+    runs-on: macos-15-intel
     timeout-minutes: 60
 
     steps:

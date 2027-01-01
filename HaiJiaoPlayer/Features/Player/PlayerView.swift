@@ -199,6 +199,9 @@ public struct PlayerView: View {
             await model.play()
         }
         .onDisappear {
+            // 离开播放页：先复位长按 2x，再停播 + 释放播放器（Bug 2 / Bug 3）
+            longPressFired = false
+            model.setLongPress2x(false)
             model.persistNow()
             model.teardown()
         }
@@ -275,7 +278,8 @@ public struct PlayerView: View {
     private var dragGesture: some Gesture {
         DragGesture(minimumDistance: 12)
             .onChanged { value in
-                if dragMode == .none {
+                // 长按 2x 生效时不要再触发快进/亮度/音量（对齐安卓版 GestureLayer）
+                if dragMode == .none && !longPressFired {
                     let w = UIScreen.main.bounds.width
                     let h = UIScreen.main.bounds.height
                     dragMode = GestureMath.resolveMode(totalDx: value.translation.width,
@@ -334,12 +338,51 @@ public struct PlayerView: View {
             }
     }
 
-    /// 长按 2x：用一个长按手势实现（按住时 2x，松开恢复）
+    /// 长按 2x：**按住时 2x，松手立刻恢复 1x 并隐藏提示**。
+    ///
+    /// ## 旧实现为什么坏
+    ///
+    /// ```swift
+    /// LongPressGesture(minimumDuration: 0.35).onEnded { ... setLongPress2x(true) }
+    /// ```
+    ///
+    /// `LongPressGesture.onEnded` 是在"长按判定成立"那一刻（0.35 秒后**手指还没松开**）
+    /// 触发的，**它感知不到松手**。于是 2x 一开就永远关不掉，
+    /// "2x" 提示也一直挂在那儿 —— 用户报告的 bug 3。
+    ///
+    /// ## 现在怎么做
+    ///
+    /// 用 `LongPressGesture.sequenced(before: DragGesture(minimumDistance: 0))`：
+    ///  - `.first(true)`  = 长按判定成立（此时开始 2x）
+    ///  - `.second(true, _)` = 手指还按着（持续 2x）
+    ///  - `.onEnded` = **手指抬起**（整个序列结束）→ 恢复 1x + 隐藏提示
+    ///
+    /// 整个序列在手指抬起时结束，所以 `onEnded` 拿到的就是"松手"信号。
     private var magnifyGesture: some Gesture {
-        LongPressGesture(minimumDuration: 0.35)
+        LongPressGesture(minimumDuration: PlaybackSpeedMachine.longPressMinimumDuration)
+            .sequenced(before: DragGesture(minimumDistance: 0))
+            .onChanged { value in
+                switch value {
+                case .first(true):
+                    // 长按成立
+                    if !longPressFired {
+                        longPressFired = true
+                        model.setLongPress2x(true)
+                    }
+                case .second(true, _):
+                    // 手指仍按着（保持 2x）
+                    if !longPressFired {
+                        longPressFired = true
+                        model.setLongPress2x(true)
+                    }
+                default:
+                    break
+                }
+            }
             .onEnded { _ in
-                longPressFired = true
-                model.setLongPress2x(true)
+                // 手指抬起 / 手势被打断 → 恢复 1x + 隐藏 "2x" 提示
+                longPressFired = false
+                model.setLongPress2x(false)
             }
     }
 

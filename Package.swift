@@ -20,6 +20,9 @@ let package = Package(
             name: "HaiJiaoCore",
             path: "HaiJiaoPlayer",
             sources: [
+                "Core/PlaybackSpeedMachine.swift",
+                "Core/PlayerTeardownPlan.swift",
+                "Core/DailyPostResolver.swift",
                 "Networking/UrlSanitizer.swift",
                 "Networking/PostContentParser.swift",
                 "Networking/APIClient.swift",
@@ -30,7 +33,11 @@ let package = Package(
         .testTarget(
             name: "HaiJiaoCoreTests",
             dependencies: ["HaiJiaoCore"],
-            path: "Tests/HaiJiaoCoreTests"
+            path: "Tests/HaiJiaoCoreTests",
+            resources: [
+                // 服务端真实抓下来的数据（bug 1 回归用）
+                .copy("Fixtures")
+            ]
         )
     ]
 )

@@ -14,6 +14,18 @@ public struct HomeView: View {
 
     public var body: some View {
         List {
+            // ---- 每日一篇（对齐安卓版 HomeScreen.kt 的 DailyCard）----
+            //
+            // 旧版本把 daily 加载进 `model.daily` 就再也没用过，
+            // 首页根本没有这个入口 —— 这就是用户说的"每日那个帖子"点不出来的原因。
+            if let daily = model.dailyPost {
+                Section {
+                    DailyCard(post: daily, shuffling: model.shuffling) {
+                        Task { await model.shuffleDaily(settings.serverURL) }
+                    }
+                }
+            }
+
             if let err = model.errorMessage {
                 Section {
                     VStack(alignment: .leading, spacing: 10) {
@@ -92,8 +104,22 @@ public final class HomeViewModel: ObservableObject {
     @Published public var daily: Post?
     @Published public var loading = false
     @Published public var errorMessage: String?
+    /// 「换一个」进行中
+    @Published public var shuffling = false
 
     private let api = APIClient()
+    /// 最近一次加载用的服务器地址（拼帖子页 URL 用）
+    private var lastBaseUrl: String = DefaultServerURL
+
+    /// 归一化后的「每日一篇」。
+    ///
+    /// 归一化保证：无论服务端给的是 `daily`（单前缀 + 裸中文 `/帖子/`）
+    /// 还是首页 HTML 降级解析出来的（无视频直链），
+    /// 都有一个**能用的帖子页地址** —— 详情页才不会空白。
+    public var dailyPost: Post? {
+        guard let d = daily else { return nil }
+        return DailyPostResolver.normalize(d, baseUrl: lastBaseUrl)
+    }
 
     /// 按作者分组的帖子
     public var postsByAuthor: [String: [Post]] {
@@ -107,6 +133,7 @@ public final class HomeViewModel: ObservableObject {
     public func load(_ baseUrl: String) async {
         loading = true
         errorMessage = nil
+        lastBaseUrl = baseUrl
         defer { loading = false }
 
         guard await api.ping(baseUrl: baseUrl) else {
@@ -118,7 +145,7 @@ public final class HomeViewModel: ObservableObject {
            !(json.posts.isEmpty && json.daily == nil) {
             authors = json.authors
             posts = json.posts
-            daily = json.daily
+            daily = json.daily.map { DailyPostResolver.normalize($0, baseUrl: baseUrl) }
             // 注意：服务端 videos[] 里可能没有 has_video 字段（实测确实如此），
             // 所以过滤条件用 playable（有直链即可播），而不是 hasVideo。
             videos = json.videos.isEmpty ? json.posts.filter { $0.playable } : json.videos
@@ -133,7 +160,18 @@ public final class HomeViewModel: ObservableObject {
         authors = parsed.authors
         posts = parsed.posts
         videos = parsed.videos
-        daily = parsed.daily
+        daily = parsed.daily.map { DailyPostResolver.normalize($0, baseUrl: baseUrl) }
+    }
+
+    /// 「换一个」：服务端洗牌（`GET /random-video` → 302 → 首页 HTML），
+    /// 跟安卓版 `HomeViewModel.shuffle()` 一致。
+    public func shuffleDaily(_ baseUrl: String) async {
+        guard !shuffling else { return }
+        shuffling = true
+        defer { shuffling = false }
+        if let p = await api.shuffleDaily(baseUrl: baseUrl) {
+            daily = DailyPostResolver.normalize(p, baseUrl: baseUrl)
+        }
     }
 
     /// 某作者的帖子（按日期倒序）
@@ -190,5 +228,68 @@ public struct AuthorPostsView: View {
         }
         .navigationTitle(author)
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// 「每日一篇」大卡片（对齐安卓版 `ui/home/HomeScreen.kt` 的 `DailyCard`）。
+///
+/// - 顶部：标题 + 「换一个」
+/// - 主体：日期 + 标题
+/// - 点标题 → 进帖子详情页（正文 / 插图 / 视频）
+@MainActor
+public struct DailyCard: View {
+
+    let post: Post
+    let shuffling: Bool
+    let onShuffle: () -> Void
+
+    public init(post: Post, shuffling: Bool = false, onShuffle: @escaping () -> Void) {
+        self.post = post
+        self.shuffling = shuffling
+        self.onShuffle = onShuffle
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("🎬 每日一篇")
+                    .font(.headline)
+                    .foregroundStyle(.orange)
+                Spacer()
+                Button(action: onShuffle) {
+                    Text(shuffling ? "换一换…" : "🔄 换一个")
+                        .font(.subheadline)
+                        .foregroundStyle(.blue)
+                }
+                .disabled(shuffling)
+            }
+
+            NavigationLink {
+                PostDetailView(post: post)
+            } label: {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(post.title.isEmpty ? "（无标题）" : post.title)
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(3)
+
+                    HStack(spacing: 10) {
+                        if !post.date.isEmpty {
+                            Text(post.date)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                        Spacer()
+                        Text("查看详情 ›")
+                            .font(.caption)
+                            .foregroundStyle(.blue)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.vertical, 6)
     }
 }

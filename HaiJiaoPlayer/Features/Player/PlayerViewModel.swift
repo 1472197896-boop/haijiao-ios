@@ -27,8 +27,14 @@ public final class PlayerViewModel: ObservableObject {
     private var endObserver: NSObjectProtocol?
     private var url: String
     private var store = PlayProgressStore.shared
-    private var lastSpeed: Double = 1.0
     private var progressTimer: Timer?
+
+    /// 长按 2x 的状态机（纯逻辑，可在 Linux 上单测）。
+    ///
+    /// 之前这里只有一个 `lastSpeed` + 一个 `longPress2x` 布尔，
+    /// "什么时候恢复 1x" 完全依赖 UI 层有没有正确回调 —— 于是就出现了
+    /// 用户报告的「2 倍速提示不会消失」。
+    private var speedMachine = PlaybackSpeedMachine()
 
     public init(url: String) {
         self.url = url
@@ -36,7 +42,7 @@ public final class PlayerViewModel: ObservableObject {
 
     public func attach(settings: AppSettings) {
         speed = settings.playSpeed
-        lastSpeed = settings.playSpeed
+        speedMachine.setBaseSpeed(settings.playSpeed)
     }
 
     // MARK: - 播放
@@ -165,20 +171,30 @@ public final class PlayerViewModel: ObservableObject {
 
     public func setSpeed(_ s: Double) {
         speed = s
-        lastSpeed = s
-        playbackRate = Float(s)
+        speedMachine.setBaseSpeed(s)
+        playbackRate = Float(speedMachine.effectiveSpeed)
         UserDefaults.standard.set(s, forKey: "haijiao.play_speed")
     }
 
-    /// 长按 2x（松开恢复）
+    /// 长按 2x（松开恢复用户自己选的倍速）。
+    ///
+    /// **幂等**：同样的值重复调用不会改 `playbackRate`。
+    ///
+    /// 为什么要幂等：`AVPlayer.rate` 赋非 0 值会让**暂停中**的播放器继续播，
+    /// 所以不能因为一次误回调就把暂停的视频重新播起来。
     public func setLongPress2x(_ on: Bool) {
-        longPress2x = on
+        guard speedMachine.accelerating != on else { return }
         if on {
-            playbackRate = 2.0
+            speedMachine.beginAccelerating()
         } else {
-            playbackRate = Float(lastSpeed)
+            speedMachine.endAccelerating()
         }
+        longPress2x = speedMachine.showsSpeedIndicator
+        playbackRate = Float(speedMachine.effectiveSpeed)
     }
+
+    /// 长按 2x 是否处于激活状态（给 UI 层判断用）
+    public var isLongPressAccelerating: Bool { speedMachine.accelerating }
 
     public func setSeekFeedback(_ v: Int?) { seekFeedback = v }
     public func setIndicator(label: String, value: Double) { indicator = (label, value) }
@@ -205,6 +221,10 @@ public final class PlayerViewModel: ObservableObject {
     /// 不用 deinit：`@MainActor` 类的 `deinit` 是非隔离的，
     /// 在里面碰 MainActor 隔离状态在严格并发下会报错。
     public func teardown() {
+        // ---- 1) 先拆观察者（顺序是硬要求）----
+        //
+        // 观察者不先拆就释放 AVPlayerItem，iOS 直接崩：
+        // "An instance of AVPlayerItem was deallocated while there were observers"
         if let timeObserver, let p = player {
             p.removeTimeObserver(timeObserver)
             self.timeObserver = nil
@@ -213,8 +233,28 @@ public final class PlayerViewModel: ObservableObject {
             NotificationCenter.default.removeObserver(endObserver)
             self.endObserver = nil
         }
+        statusObservation = nil
+        bufferObservation = nil
+        rateObservation = nil
         progressTimer?.invalidate()
         progressTimer = nil
+
+        // ---- 2) 停播（Bug 2 的根因）----
+        //
+        // 旧代码只拆了观察者，**没有 pause、没有摘 currentItem**，
+        // 于是从播放页返回后视频还在继续播（用户报告："返回这个视频还会继续播放，
+        // 也就是说它还有音频"）。
+        player?.pause()
+        isPlaying = false
+
+        // ---- 3) 摘掉 currentItem 并释放（AVPlayerLayer 会随之断开）----
+        player?.replaceCurrentItem(with: nil)
+        item = nil
+        player = nil
+
+        // ---- 4) 长按状态复位（避免下次进来还是 2x）----
+        speedMachine.endAccelerating()
+        longPress2x = false
     }
 }
 

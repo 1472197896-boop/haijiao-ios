@@ -1,0 +1,94 @@
+name: iOS Build (intel)
+
+# 备用：macOS Intel runner 池。
+# 公开仓库免费额度里 Intel 池（macos-13 / macos-15-large 等）通常比 arm64 池好排。
+# 只允许手动触发，避免和主 workflow 抢同一个 arm64 队列。
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build unsigned ipa (intel)
+    runs-on: macos-13
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: |
+          set -euo pipefail
+          xcodegen generate --spec project.yml
+          ls -la HaiJiaoPlayer.xcodeproj
+
+      - name: Run unit tests (SwiftPM)
+        run: swift test
+
+      - name: Build (simulator smoke test)
+        run: |
+          set -euo pipefail
+          xcodebuild -project HaiJiaoPlayer.xcodeproj -scheme HaiJiaoPlayer \
+            -sdk iphonesimulator -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO build \
+            | tee /tmp/build-sim.log
+          tail -60 /tmp/build-sim.log
+
+      - name: Archive (unsigned)
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          xcodebuild -project HaiJiaoPlayer.xcodeproj -scheme HaiJiaoPlayer \
+            -sdk iphoneos -configuration Release \
+            -archivePath build/HaiJiaoPlayer.xcarchive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM="" \
+            archive \
+            | tee /tmp/archive.log
+          tail -60 /tmp/archive.log
+
+      - name: Export ipa (unsigned)
+        run: |
+          set -euo pipefail
+          mkdir -p build/ipa
+          xcodebuild -exportArchive \
+            -archivePath build/HaiJiaoPlayer.xcarchive \
+            -exportOptionsPlist ExportOptions.plist \
+            -exportPath build/ipa \
+            | tee /tmp/export.log
+          ls -la build/ipa || true
+
+      - name: Package Payload zip (fallback)
+        if: always()
+        run: |
+          set -euo pipefail
+          APP=$(find build/HaiJiaoPlayer.xcarchive/Products -name '*.app' -maxdepth 3 2>/dev/null | head -1 || true)
+          if [ -n "${APP}" ]; then
+            rm -rf build/Payload
+            mkdir -p build/Payload
+            cp -R "$APP" build/Payload/
+            (cd build && ditto -c -k --keepParent Payload HaiJiaoPlayer-app.zip)
+            echo "Payload zip ready"
+            ls -la build/
+          else
+            echo "no .app found (archive step may have failed)"
+          fi
+
+      - name: Upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: HaiJiaoPlayer-unsigned-intel
+          path: |
+            build/ipa
+            build/HaiJiaoPlayer-app.zip
+          if-no-files-found: warn
+          retention-days: 7

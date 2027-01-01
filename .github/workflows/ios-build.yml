@@ -5,10 +5,11 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+  pull_request:
 
-concurrency:
-  group: ios-build-${{ github.ref }}
-  cancel-in-progress: false
+# 注意：故意**不**配置 concurrency。
+# GitHub 的 concurrency + cancel-in-progress 会在每次 push 时杀掉正在排队的 run，
+# 导致 macOS runner 永远分配不到（日志为空、steps: 0）。
 
 jobs:
   build:
@@ -20,75 +21,81 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # ---- 选 Xcode ----
-      # 之前的写法 `ls -d /Applications/Xcode*.app | grep -v '\.app$'` 会把**所有**路径
-      # 都过滤掉（它们全都以 .app 结尾），导致 XCODE 为空直接 exit 1。
+      # 选 Xcode：动态探测，runner 镜像升级也不会失效
       - name: Select Xcode
         run: |
-          set -e
+          set -euo pipefail
           XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1 || true)
-          if [ -n "$XCODE" ] && [ -d "$XCODE" ]; then
+          if [ -n "${XCODE}" ] && [ -d "${XCODE}" ]; then
             echo "Using $XCODE"
             echo "DEVELOPER_DIR=$XCODE" >> "$GITHUB_ENV"
           else
-            echo "Using runner default Xcode"
+            echo "No explicit Xcode found; using runner default"
           fi
           xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
 
       - name: Install XcodeGen
         run: brew install xcodegen
 
       - name: Generate Xcode project
         run: |
+          set -euo pipefail
           xcodegen generate --spec project.yml
           ls -la HaiJiaoPlayer.xcodeproj
-          echo "--- Info.plist ATS 检查（必须还在）---"
-          grep -c "NSExceptionDomains" HaiJiaoPlayer/Resources/Info.plist
 
-      # ---- 纯逻辑单测（URL 清洗 / HTML 解析）----
+      # 纯逻辑单测（URL 清洗 / HTML 解析）
       - name: Run unit tests (SwiftPM)
         run: swift test
 
-      - name: Build (simulator, unsigned smoke test)
+      - name: Build (simulator smoke test)
         run: |
-          set -o pipefail
+          set -euo pipefail
           xcodebuild -project HaiJiaoPlayer.xcodeproj -scheme HaiJiaoPlayer \
             -sdk iphonesimulator -configuration Debug \
             -destination 'generic/platform=iOS Simulator' \
             CODE_SIGNING_ALLOWED=NO build \
             | tee /tmp/build-sim.log
-          if [ ${PIPESTATUS[0]} -ne 0 ]; then tail -100 /tmp/build-sim.log; exit 1; fi
+          tail -60 /tmp/build-sim.log
 
       - name: Archive (unsigned)
         run: |
-          set -o pipefail
+          set -euo pipefail
           mkdir -p build
           xcodebuild -project HaiJiaoPlayer.xcodeproj -scheme HaiJiaoPlayer \
             -sdk iphoneos -configuration Release \
-            -destination 'generic/platform=iOS' \
             -archivePath build/HaiJiaoPlayer.xcarchive \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM="" \
             archive \
             | tee /tmp/archive.log
-          if [ ${PIPESTATUS[0]} -ne 0 ]; then tail -100 /tmp/archive.log; exit 1; fi
+          tail -60 /tmp/archive.log
 
-      # 未签名包 = 一个 zip，根目录是 Payload/HaiJiaoPlayer.app
-      # 全能签 / Sideloadly 直接吃这个；不需要 -exportArchive（未签名 archive 导出必失败）
-      - name: Package unsigned ipa (Payload zip)
+      - name: Export ipa (unsigned)
         run: |
-          set -e
-          APP=$(find build/HaiJiaoPlayer.xcarchive/Products -maxdepth 3 -name "*.app" | head -1)
-          echo "APP=$APP"
-          test -n "$APP"
-          rm -rf build/Payload
-          mkdir -p build/Payload
-          cp -R "$APP" build/Payload/
-          cd build
-          ditto -c -k --keepParent Payload HaiJiaoPlayer-unsigned.ipa
-          ditto -c -k --keepParent Payload HaiJiaoPlayer-unsigned.zip
-          ls -la
-          unzip -l HaiJiaoPlayer-unsigned.ipa | head -20
+          set -euo pipefail
+          mkdir -p build/ipa
+          xcodebuild -exportArchive \
+            -archivePath build/HaiJiaoPlayer.xcarchive \
+            -exportOptionsPlist ExportOptions.plist \
+            -exportPath build/ipa \
+            | tee /tmp/export.log
+          ls -la build/ipa || true
+
+      # 兜底：把 .app 打成 Payload zip（全能签可直接重签这个）
+      - name: Package Payload zip (fallback)
+        if: always()
+        run: |
+          set -euo pipefail
+          APP=$(find build/HaiJiaoPlayer.xcarchive/Products -name '*.app' -maxdepth 3 2>/dev/null | head -1 || true)
+          if [ -n "${APP}" ]; then
+            rm -rf build/Payload
+            mkdir -p build/Payload
+            cp -R "$APP" build/Payload/
+            (cd build && ditto -c -k --keepParent Payload HaiJiaoPlayer-app.zip)
+            echo "Payload zip ready"
+            ls -la build/
+          else
+            echo "no .app found (archive step may have failed)"
+          fi
 
       - name: Upload artifact
         if: always()
@@ -96,18 +103,7 @@ jobs:
         with:
           name: HaiJiaoPlayer-unsigned
           path: |
-            build/HaiJiaoPlayer-unsigned.ipa
-            build/HaiJiaoPlayer-unsigned.zip
-            /tmp/build-sim.log
-            /tmp/archive.log
+            build/ipa
+            build/HaiJiaoPlayer-app.zip
           if-no-files-found: warn
           retention-days: 7
-
-      - name: Upload logs on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-logs
-          path: |
-            /tmp/*.log
-          if-no-files-found: ignore

@@ -1,9 +1,6 @@
 import SwiftUI
 
-/// 首页：**只显示作者列表**（点谁看谁）。
-///
-/// 对应安卓版 `ui/home/HomeScreen.kt` 的作者胶囊区，
-/// 但按需求"首页只显示作者列表"简化成一张列表。
+/// 首页：每日一篇（有可用的帖子页时）和作者列表。
 @MainActor
 public struct HomeView: View {
 
@@ -101,24 +98,25 @@ public final class HomeViewModel: ObservableObject {
     @Published public var authors: [Author] = []
     @Published public var posts: [Post] = []
     @Published public var videos: [Post] = []
-    @Published public var daily: Post?
+    @Published public private(set) var daily: Post?
     @Published public var loading = false
     @Published public var errorMessage: String?
     /// 「换一个」进行中
     @Published public var shuffling = false
 
     private let api = APIClient()
-    /// 最近一次加载用的服务器地址（拼帖子页 URL 用）
-    private var lastBaseUrl: String = DefaultServerURL
 
-    /// 归一化后的「每日一篇」。
-    ///
-    /// 归一化保证：无论服务端给的是 `daily`（单前缀 + 裸中文 `/帖子/`）
-    /// 还是首页 HTML 降级解析出来的（无视频直链），
-    /// 都有一个**能用的帖子页地址** —— 详情页才不会空白。
-    public var dailyPost: Post? {
-        guard let d = daily else { return nil }
-        return DailyPostResolver.normalize(d, baseUrl: lastBaseUrl)
+    /// 只在接收数据时归一化一次，视图重绘时不再处理 URL。
+    public var dailyPost: Post? { daily }
+
+    private func resolvedDaily(_ candidate: Post?, baseUrl: String) -> Post? {
+        guard let candidate else { return nil }
+        let post = DailyPostResolver.normalize(candidate, baseUrl: baseUrl)
+        guard let url = URL(string: post.postUrl),
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty,
+              !url.path.isEmpty, url.path != "/" else { return nil }
+        return post
     }
 
     /// 按作者分组的帖子
@@ -133,7 +131,6 @@ public final class HomeViewModel: ObservableObject {
     public func load(_ baseUrl: String) async {
         loading = true
         errorMessage = nil
-        lastBaseUrl = baseUrl
         defer { loading = false }
 
         guard await api.ping(baseUrl: baseUrl) else {
@@ -141,15 +138,20 @@ public final class HomeViewModel: ObservableObject {
             return
         }
 
-        if let json = await api.fetchPostsJSON(baseUrl: baseUrl),
-           !(json.posts.isEmpty && json.daily == nil) {
-            authors = json.authors
-            posts = json.posts
-            daily = json.daily.map { DailyPostResolver.normalize($0, baseUrl: baseUrl) }
-            // 注意：服务端 videos[] 里可能没有 has_video 字段（实测确实如此），
-            // 所以过滤条件用 playable（有直链即可播），而不是 hasVideo。
-            videos = json.videos.isEmpty ? json.posts.filter { $0.playable } : json.videos
-            return
+        if let json = await api.fetchPostsJSON(baseUrl: baseUrl) {
+            let apiDaily = resolvedDaily(json.daily, baseUrl: baseUrl)
+            if !json.posts.isEmpty || apiDaily != nil {
+                authors = json.authors
+                posts = json.posts
+                // videos[] 可能没有 has_video，保留原有的直链筛选逻辑。
+                videos = json.videos.isEmpty ? json.posts.filter { $0.playable } : json.videos
+                daily = apiDaily
+                // 列表可用时只补每日一篇，HTML 失败也不覆盖 API 列表。
+                if apiDaily == nil, let home = await api.fetchHomeHTML(baseUrl: baseUrl) {
+                    daily = resolvedDaily(home.daily, baseUrl: baseUrl)
+                }
+                return
+            }
         }
 
         // ---- 降级：解析 HTML ----
@@ -160,7 +162,7 @@ public final class HomeViewModel: ObservableObject {
         authors = parsed.authors
         posts = parsed.posts
         videos = parsed.videos
-        daily = parsed.daily.map { DailyPostResolver.normalize($0, baseUrl: baseUrl) }
+        daily = resolvedDaily(parsed.daily, baseUrl: baseUrl)
     }
 
     /// 「换一个」：服务端洗牌（`GET /random-video` → 302 → 首页 HTML），
@@ -169,8 +171,9 @@ public final class HomeViewModel: ObservableObject {
         guard !shuffling else { return }
         shuffling = true
         defer { shuffling = false }
-        if let p = await api.shuffleDaily(baseUrl: baseUrl) {
-            daily = DailyPostResolver.normalize(p, baseUrl: baseUrl)
+        let candidate = await api.shuffleDaily(baseUrl: baseUrl)
+        if let post = resolvedDaily(candidate, baseUrl: baseUrl) {
+            daily = post
         }
     }
 
@@ -261,6 +264,7 @@ public struct DailyCard: View {
                         .font(.subheadline)
                         .foregroundStyle(.blue)
                 }
+                .buttonStyle(.borderless)
                 .disabled(shuffling)
             }
 
@@ -287,6 +291,7 @@ public struct DailyCard: View {
                     }
                 }
                 .padding(.vertical, 4)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }

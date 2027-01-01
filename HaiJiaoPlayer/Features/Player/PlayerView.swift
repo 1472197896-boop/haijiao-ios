@@ -100,8 +100,10 @@ public struct PlayerView: View {
     @State private var pendingSingleTap: Task<Void, Never>?
     @State private var showControls = true
     @State private var showSpeedMenu = false
-    @State private var longPressFired = false
+    @GestureState private var holdingForSpeed = false
+    @GestureState private var dragging = false
     @State private var hideTask: Task<Void, Never>?
+    @State private var feedbackTask: Task<Void, Never>?
 
     public init(url: String, title: String, author: String = "", date: String = "") {
         self.url = url
@@ -198,15 +200,26 @@ public struct PlayerView: View {
             model.attach(settings: settings)
             await model.play()
         }
+        .onChange(of: holdingForSpeed) { _, held in
+            model.setLongPress2x(held && scenePhase == .active && dragMode == .none)
+        }
+        .onChange(of: dragging) { _, active in
+            if !active { finishDrag() }
+        }
         .onDisappear {
-            // 离开播放页：先复位长按 2x，再停播 + 释放播放器（Bug 2 / Bug 3）
-            longPressFired = false
-            model.setLongPress2x(false)
+            pendingSingleTap?.cancel()
+            hideTask?.cancel()
+            feedbackTask?.cancel()
+            finishDrag()
             model.persistNow()
             model.teardown()
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { model.persistNow() }
+            if phase != .active {
+                model.setLongPress2x(false)
+                finishDrag()
+                model.persistNow()
+            }
         }
     }
 
@@ -277,11 +290,11 @@ public struct PlayerView: View {
 
     private var dragGesture: some Gesture {
         DragGesture(minimumDistance: 12)
+            .updating($dragging) { _, active, _ in active = true }
             .onChanged { value in
-                // 长按 2x 生效时不要再触发快进/亮度/音量（对齐安卓版 GestureLayer）
-                if dragMode == .none && !longPressFired {
+                guard scenePhase == .active, !model.longPress2x else { return }
+                if dragMode == .none {
                     let w = UIScreen.main.bounds.width
-                    let h = UIScreen.main.bounds.height
                     dragMode = GestureMath.resolveMode(totalDx: value.translation.width,
                                                       totalDy: value.translation.height,
                                                       startX: value.startLocation.x,
@@ -325,64 +338,30 @@ public struct PlayerView: View {
                     break
                 }
             }
-            .onEnded { value in
-                switch dragMode {
-                case .seek:
-                    model.setSeekFeedback(nil)
-                case .brightness, .volume:
-                    model.setIndicator(nil)
-                case .none:
-                    break
-                }
-                dragMode = .none
-            }
+            .onEnded { _ in finishDrag() }
     }
 
-    /// 长按 2x：**按住时 2x，松手立刻恢复 1x 并隐藏提示**。
-    ///
-    /// ## 旧实现为什么坏
-    ///
-    /// ```swift
-    /// LongPressGesture(minimumDuration: 0.35).onEnded { ... setLongPress2x(true) }
-    /// ```
-    ///
-    /// `LongPressGesture.onEnded` 是在"长按判定成立"那一刻（0.35 秒后**手指还没松开**）
-    /// 触发的，**它感知不到松手**。于是 2x 一开就永远关不掉，
-    /// "2x" 提示也一直挂在那儿 —— 用户报告的 bug 3。
-    ///
-    /// ## 现在怎么做
-    ///
-    /// 用 `LongPressGesture.sequenced(before: DragGesture(minimumDistance: 0))`：
-    ///  - `.first(true)`  = 长按判定成立（此时开始 2x）
-    ///  - `.second(true, _)` = 手指还按着（持续 2x）
-    ///  - `.onEnded` = **手指抬起**（整个序列结束）→ 恢复 1x + 隐藏提示
-    ///
-    /// 整个序列在手指抬起时结束，所以 `onEnded` 拿到的就是"松手"信号。
+    private func finishDrag() {
+        switch dragMode {
+        case .seek: model.setSeekFeedback(nil)
+        case .brightness, .volume: model.setIndicator(nil)
+        case .none: return
+        }
+        dragMode = .none
+    }
+
+    // 第一阶段仍在等 0.35 秒；移动超过 10pt 就让给普通拖动。
+    // 第二阶段才加速。手指抬起或系统取消时，GestureState 自动复位。
     private var magnifyGesture: some Gesture {
-        LongPressGesture(minimumDuration: PlaybackSpeedMachine.longPressMinimumDuration)
+        LongPressGesture(minimumDuration: PlaybackSpeedMachine.longPressMinimumDuration,
+                         maximumDistance: 10)
             .sequenced(before: DragGesture(minimumDistance: 0))
-            .onChanged { value in
-                switch value {
-                case .first(true):
-                    // 长按成立
-                    if !longPressFired {
-                        longPressFired = true
-                        model.setLongPress2x(true)
-                    }
-                case .second(true, _):
-                    // 手指仍按着（保持 2x）
-                    if !longPressFired {
-                        longPressFired = true
-                        model.setLongPress2x(true)
-                    }
-                default:
-                    break
+            .updating($holdingForSpeed) { value, held, _ in
+                if case .second(true, _) = value {
+                    held = true
+                } else {
+                    held = false
                 }
-            }
-            .onEnded { _ in
-                // 手指抬起 / 手势被打断 → 恢复 1x + 隐藏 "2x" 提示
-                longPressFired = false
-                model.setLongPress2x(false)
             }
     }
 
@@ -427,8 +406,10 @@ public struct PlayerView: View {
     }
 
     private func scheduleClearFeedback() {
-        Task {
+        feedbackTask?.cancel()
+        feedbackTask = Task {
             try? await Task.sleep(nanoseconds: 800_000_000)
+            guard !Task.isCancelled, dragMode == .none else { return }
             model.setSeekFeedback(nil)
         }
     }

@@ -18,8 +18,11 @@ public final class PlayerViewModel: ObservableObject {
     @Published public var indicator: (label: String, value: Double)?
     @Published public var errorMessage: String?
 
-    public private(set) var player: AVPlayer?
+    @Published public private(set) var player: AVPlayer?
     private var item: AVPlayerItem?
+    private var playbackSession: UUID?
+    private var didHandleReady = false
+    private weak var settings: AppSettings?
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
     private var bufferObservation: NSKeyValueObservation?
@@ -41,6 +44,7 @@ public final class PlayerViewModel: ObservableObject {
     }
 
     public func attach(settings: AppSettings) {
+        self.settings = settings
         speed = settings.playSpeed
         speedMachine.setBaseSpeed(settings.playSpeed)
     }
@@ -48,6 +52,7 @@ public final class PlayerViewModel: ObservableObject {
     // MARK: - 播放
 
     public func play() async {
+        guard !Task.isCancelled, player == nil else { return }
         let cleanUrl = UrlSanitizer.fix(url)
         guard let u = URL(string: cleanUrl) else {
             errorMessage = "视频地址无效：\(cleanUrl)"
@@ -65,15 +70,21 @@ public final class PlayerViewModel: ObservableObject {
 
         let p = AVPlayer(playerItem: newItem)
         p.automaticallyWaitsToMinimizeStalling = true
+        let session = UUID()
+        playbackSession = session
+        didHandleReady = false
         player = p
         item = newItem
 
-        // 状态
-        statusObservation = newItem.observe(\.status, options: [.new]) { [weak self] item, _ in
-            Task { @MainActor in
-                guard let self else { return }
+        // 已排队的 Task 不随 KVO 解绑而取消；只在主线程取当前会话的播放器。
+        statusObservation = newItem.observe(\.status, options: [.initial, .new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.playbackSession == session,
+                      let item = self.item, let player = self.player else { return }
                 switch item.status {
                 case .readyToPlay:
+                    guard !self.didHandleReady else { return }
+                    self.didHandleReady = true
                     self.isBuffering = false
                     let secs = item.duration.seconds
                     if secs.isFinite && secs > 0 {
@@ -86,10 +97,10 @@ public final class PlayerViewModel: ObservableObject {
                     if resume > 0 {
                         self.seek(toMs: resume)
                     }
-                    self.playbackRate = Float(self.speed)
-                    p.play()
-                    self.isPlaying = true
+                    self.startPlayback(player)
                 case .failed:
+                    self.isPlaying = false
+                    self.setLongPress2x(false)
                     self.errorMessage = item.error?.localizedDescription ?? "加载失败"
                     self.isBuffering = false
                 default:
@@ -98,44 +109,65 @@ public final class PlayerViewModel: ObservableObject {
             }
         }
 
-        bufferObservation = newItem.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] item, _ in
-            Task { @MainActor in
-                self?.isBuffering = item.isPlaybackBufferEmpty
+        bufferObservation = newItem.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.playbackSession == session, let item = self.item else { return }
+                self.isBuffering = item.isPlaybackBufferEmpty
+            }
+        }
+
+        // 系统音频中断也会令播放器暂停，此时只清提示，不写入正速率。
+        rateObservation = p.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.playbackSession == session, let player = self.player else { return }
+                let playing = player.timeControlStatus != .paused
+                if self.isPlaying != playing { self.isPlaying = playing }
+                if !playing { self.setLongPress2x(false) }
             }
         }
 
         // 进度轮询（0.5s）
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
         timeObserver = p.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
-            Task { @MainActor in
-                guard let self else { return }
-                self.positionMs = Int64(time.seconds * 1000)
+            let seconds = time.seconds
+            Task { @MainActor [weak self] in
+                guard let self, self.playbackSession == session, seconds.isFinite else { return }
+                self.positionMs = Int64(seconds * 1000)
             }
         }
 
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: newItem, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
-                self?.isPlaying = false
-                self?.persistNow()
+            Task { @MainActor [weak self] in
+                guard let self, self.playbackSession == session else { return }
+                self.isPlaying = false
+                self.setLongPress2x(false)
+                self.persistNow()
             }
         }
 
-        startAutoSave()
+        startAutoSave(session: session)
     }
 
-    private var playbackRate: Float = 1.0 {
-        didSet { player?.rate = playbackRate }
+    // 仅首次就绪或用户明确请求播放时起播。play() 使用 defaultRate。
+    private func startPlayback(_ player: AVPlayer) {
+        player.defaultRate = Float(speedMachine.baseSpeed)
+        player.play()
+        isPlaying = true
     }
 
-    private func startAutoSave() {
+    private func applySpeedIfPlaying() {
+        guard isPlaying, let player, player.timeControlStatus != .paused else { return }
+        player.rate = Float(speedMachine.effectiveSpeed)
+    }
+
+    private func startAutoSave(session: UUID) {
         progressTimer?.invalidate()
         progressTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.durationMs > 0, self.positionMs > 0 else { return }
-                self.store.save(url: UrlSanitizer.fix(self.url),
-                               positionMs: self.positionMs, durationMs: self.durationMs)
+            Task { @MainActor [weak self] in
+                guard let self, self.playbackSession == session else { return }
+                self.persistNow()
             }
         }
     }
@@ -146,14 +178,13 @@ public final class PlayerViewModel: ObservableObject {
     }
 
     public func togglePlayPause() {
-        guard let p = player else { return }
+        guard didHandleReady, let p = player, item?.status == .readyToPlay else { return }
         if isPlaying {
             p.pause()
             isPlaying = false
+            setLongPress2x(false)
         } else {
-            p.play()
-            playbackRate = Float(speed)
-            isPlaying = true
+            startPlayback(p)
         }
     }
 
@@ -172,25 +203,22 @@ public final class PlayerViewModel: ObservableObject {
     public func setSpeed(_ s: Double) {
         speed = s
         speedMachine.setBaseSpeed(s)
-        playbackRate = Float(speedMachine.effectiveSpeed)
-        UserDefaults.standard.set(s, forKey: "haijiao.play_speed")
+        settings?.playSpeed = s
+        player?.defaultRate = Float(s)
+        applySpeedIfPlaying()
     }
 
-    /// 长按 2x（松开恢复用户自己选的倍速）。
-    ///
-    /// **幂等**：同样的值重复调用不会改 `playbackRate`。
-    ///
-    /// 为什么要幂等：`AVPlayer.rate` 赋非 0 值会让**暂停中**的播放器继续播，
-    /// 所以不能因为一次误回调就把暂停的视频重新播起来。
+    /// 临时加速不改用户的默认速率。暂停后只清状态，不用正速率重新起播。
     public func setLongPress2x(_ on: Bool) {
         guard speedMachine.accelerating != on else { return }
         if on {
+            guard isPlaying, let player, player.timeControlStatus != .paused else { return }
             speedMachine.beginAccelerating()
         } else {
             speedMachine.endAccelerating()
         }
         longPress2x = speedMachine.showsSpeedIndicator
-        playbackRate = Float(speedMachine.effectiveSpeed)
+        applySpeedIfPlaying()
     }
 
     /// 长按 2x 是否处于激活状态（给 UI 层判断用）
@@ -221,6 +249,9 @@ public final class PlayerViewModel: ObservableObject {
     /// 不用 deinit：`@MainActor` 类的 `deinit` 是非隔离的，
     /// 在里面碰 MainActor 隔离状态在严格并发下会报错。
     public func teardown() {
+        // 首先让已经入队的 KVO、进度、结束和定时回调全部失效。
+        playbackSession = nil
+        didHandleReady = false
         // ---- 1) 先拆观察者（顺序是硬要求）----
         //
         // 观察者不先拆就释放 AVPlayerItem，iOS 直接崩：
@@ -245,7 +276,9 @@ public final class PlayerViewModel: ObservableObject {
         // 于是从播放页返回后视频还在继续播（用户报告："返回这个视频还会继续播放，
         // 也就是说它还有音频"）。
         player?.pause()
+        item?.cancelPendingSeeks()
         isPlaying = false
+        isBuffering = false
 
         // ---- 3) 摘掉 currentItem 并释放（AVPlayerLayer 会随之断开）----
         player?.replaceCurrentItem(with: nil)

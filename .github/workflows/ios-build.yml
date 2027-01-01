@@ -1,11 +1,7 @@
 name: iOS Build
 
 on:
-  push:
-    branches: [main]
-    tags: ['v*']
   workflow_dispatch:
-  pull_request:
 
 # 注意：故意**不**配置 concurrency。
 # GitHub 的 concurrency + cancel-in-progress 会在每次 push 时杀掉正在排队的 run，

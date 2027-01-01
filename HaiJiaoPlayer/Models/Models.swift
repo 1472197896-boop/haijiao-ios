@@ -35,6 +35,19 @@ public struct Post: Codable, Identifiable, Hashable {
         case postUrl = "post_url"
     }
 
+    // videos[] 只带直链和部分元数据。仅对缺失或 null 补默认值，类型错误仍抛出。
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        id = try fields.decodeIfPresent(String.self, forKey: .id) ?? ""
+        author = try fields.decodeIfPresent(String.self, forKey: .author) ?? ""
+        title = try fields.decodeIfPresent(String.self, forKey: .title) ?? ""
+        date = try fields.decodeIfPresent(String.self, forKey: .date) ?? ""
+        let directURL = try fields.decodeIfPresent(String.self, forKey: .url) ?? ""
+        url = directURL
+        postUrl = try fields.decodeIfPresent(String.self, forKey: .postUrl) ?? ""
+        hasVideo = try fields.decodeIfPresent(Bool.self, forKey: .hasVideo) ?? !directURL.isEmpty
+    }
+
     /// 用于展示的日期，如 "12-31"
     public var shortDate: String {
         date.count >= 10 ? String(date.dropFirst(5).prefix(5)) : date
@@ -103,6 +116,22 @@ public struct PostsResponse: Codable {
         case authors, daily, recent, posts, videos
         case videoCount = "video_count"
         case postCount = "post_count"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        // posts 必须是数组；错误响应仍交由调用方走 HTML 降级。
+        let posts = try fields.decode([Post].self, forKey: .posts)
+        let videos = try fields.decodeIfPresent([Post].self, forKey: .videos) ?? []
+        self.init(
+            authors: try fields.decodeIfPresent([Author].self, forKey: .authors) ?? [],
+            daily: try fields.decodeIfPresent(Post.self, forKey: .daily),
+            recent: try fields.decodeIfPresent([Post].self, forKey: .recent) ?? [],
+            posts: posts,
+            videos: videos,
+            videoCount: try fields.decodeIfPresent(Int.self, forKey: .videoCount) ?? videos.count,
+            postCount: try fields.decodeIfPresent(Int.self, forKey: .postCount) ?? posts.count
+        )
     }
 }
 

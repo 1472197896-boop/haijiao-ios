@@ -359,7 +359,7 @@ public struct SettingsView: View {
             HStack {
                 Text("版本")
                 Spacer()
-                Text("1.1.0 (3)").foregroundStyle(.secondary)
+                Text("1.1.1 (4)").foregroundStyle(.secondary)
             }
             Text("海角播放器 · iOS 版").font(.footnote)
             Text("纯局域网访问，不联公网、无广告 SDK、无统计 SDK。")

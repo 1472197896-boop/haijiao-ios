@@ -34,12 +34,15 @@ struct HomeHistoryTab: View {
     @State private var selected: Set<String> = []
     @State private var postTarget: PostTarget?
     @State private var playTarget: PlayTarget?
+    /// 长按生效后短暂屏蔽点击，避免「长按松手」又触发打开（进入多选后点击只切换选中）
+    @State private var suppressTapUntil: Date = .distantPast
 
     var body: some View {
         GeometryReader { geo in
             let columns = HomeCatalog.columnCount(forWidth: Double(geo.size.width))
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
+            VStack(spacing: 0) {
+                // 顶部分段 + 多选操作栏固定在列表外，滚动时也一直可见
+                VStack(spacing: 8) {
                     Picker("历史", selection: $segment) {
                         ForEach(HistorySegment.allCases) { item in
                             Text(item.label).tag(item)
@@ -48,44 +51,38 @@ struct HomeHistoryTab: View {
                     .pickerStyle(.segmented)
                     .onChange(of: segment) { _, _ in exitSelection() }
 
-                    if settings.incognito {
-                        incognitoState
-                    } else {
-                        switch segment {
-                        case .watching:
-                            watchingSection(columns: columns)
-                        case .reading:
-                            readingSection(columns: columns)
-                        }
+                    if selecting {
+                        selectionBar
                     }
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 6)
-                .padding(.bottom, 28)
+                .padding(.bottom, 8)
+
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        if settings.incognito {
+                            incognitoState
+                        } else {
+                            switch segment {
+                            case .watching:
+                                watchingSection(columns: columns)
+                            case .reading:
+                                readingSection(columns: columns)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 4)
+                    .padding(.bottom, 28)
+                }
             }
         }
         .background(HomePalette.screen(scheme).ignoresSafeArea())
         .navigationTitle(selecting ? "已选 \(selected.count) 项" : "历史")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if selecting {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        exitSelection()
-                    } label: {
-                        Text("取消")
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(role: .destructive) {
-                        deleteSelected()
-                    } label: {
-                        Text("删除")
-                    }
-                    .disabled(selected.isEmpty)
-                }
-            }
-        }
+        // 注意：删除/取消不依赖 navigation toolbar（Tab 子页 toolbar 真机上可能不显示），
+        // 全部走内容顶部的内嵌选择栏。
         .onDisappear { exitSelection() }
         .navigationDestination(item: $postTarget) { target in
             PostDetailView(post: target.post, sequence: target.sequence)
@@ -93,6 +90,82 @@ struct HomeHistoryTab: View {
         .navigationDestination(item: $playTarget) { target in
             PlayerView(url: target.url, title: target.title, author: target.author, date: target.date)
         }
+    }
+
+    // MARK: - 内嵌多选操作栏
+
+    /// 当前分段全部可选项的 id（全选用）
+    private var currentSegmentIDs: [String] {
+        switch segment {
+        case .watching:
+            return watchRows.map { $0.id }
+        case .reading:
+            return readRows.map { $0.id }
+        }
+    }
+
+    /// 内嵌多选栏：「已选 N 项」+ 全选/取消全选 + 取消 + 删除（红，空选禁用）
+    private var selectionBar: some View {
+        let ids = currentSegmentIDs
+        let allSelected = !ids.isEmpty && ids.allSatisfy { selected.contains($0) }
+        return HStack(spacing: 6) {
+            Text("已选 \(selected.count) 项")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(HomePalette.accent(scheme))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Spacer(minLength: 2)
+
+            Button {
+                if allSelected {
+                    selected = []
+                } else {
+                    selected = Set(ids)
+                }
+            } label: {
+                Text(allSelected ? "取消全选" : "全选")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(HomePalette.accent(scheme))
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(HomePalette.accentSoft(scheme)))
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(ids.isEmpty)
+
+            Button {
+                exitSelection()
+            } label: {
+                Text("取消")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(HomePalette.accentSoft(scheme)))
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                deleteSelected()
+            } label: {
+                Text("删除")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(selected.isEmpty ? Color.gray.opacity(0.45) : Color.red))
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(selected.isEmpty)
+            .accessibilityLabel("删除已选条目")
+        }
+        .homeCard(scheme, radius: 14)
     }
 
     // MARK: - 无痕空态
@@ -211,6 +284,11 @@ struct HomeHistoryTab: View {
 
     // MARK: - 交互
 
+    /// 点击是否被长按后的抑制窗口挡住
+    private var tapSuppressed: Bool {
+        Date() < suppressTapUntil
+    }
+
     private func enterSelection(_ id: String) {
         guard !id.isEmpty else { return }
         selecting = true
@@ -232,6 +310,7 @@ struct HomeHistoryTab: View {
     }
 
     private func tapWatch(_ row: WatchRow) {
+        if tapSuppressed { return }
         if selecting {
             toggle(row.id)
         } else {
@@ -240,6 +319,7 @@ struct HomeHistoryTab: View {
     }
 
     private func tapRead(_ row: ReadRow) {
+        if tapSuppressed { return }
         if selecting {
             toggle(row.id)
         } else {
@@ -247,7 +327,10 @@ struct HomeHistoryTab: View {
         }
     }
 
+    /// 长按：立刻进入多选并选中该条，同时把随后可能到来的点击压住 0.7 秒
     private func longPress(_ id: String) {
+        guard !id.isEmpty else { return }
+        suppressTapUntil = Date().addingTimeInterval(0.7)
         if selecting {
             toggle(id)
         } else {
@@ -382,7 +465,12 @@ struct WatchCard: View {
         .homeCard(scheme, radius: 16, selected: isSelected)
         .contentShape(Rectangle())
         .onTapGesture(perform: onTap)
-        .onLongPressGesture(minimumDuration: 0.45, perform: onLongPress)
+        // 长按必须用 highPriorityGesture：真机上 `.onTapGesture` 会抢走 `.onLongPressGesture`，
+        // 导致长按没反应。maximumDistance 24 保证手指滑动时让位给外层 ScrollView。
+        .highPriorityGesture(
+            LongPressGesture(minimumDuration: 0.35, maximumDistance: 24)
+                .onEnded { _ in onLongPress() }
+        )
     }
 
     private var latestSeq: Int {
@@ -448,6 +536,11 @@ struct ReadCard: View {
         .homeCard(scheme, radius: 16, selected: isSelected)
         .contentShape(Rectangle())
         .onTapGesture(perform: onTap)
-        .onLongPressGesture(minimumDuration: 0.45, perform: onLongPress)
+        // 长按必须用 highPriorityGesture：真机上 `.onTapGesture` 会抢走 `.onLongPressGesture`，
+        // 导致长按没反应。maximumDistance 24 保证手指滑动时让位给外层 ScrollView。
+        .highPriorityGesture(
+            LongPressGesture(minimumDuration: 0.35, maximumDistance: 24)
+                .onEnded { _ in onLongPress() }
+        )
     }
 }

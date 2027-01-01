@@ -75,8 +75,19 @@ public struct HomeView: View {
             }
         }
         .overlay(alignment: .bottom) { toastLayer }
+        // 设置入口放在根层：任何 tab 都能进设置（Tab 子页的 toolbar 真机上可能不显示）
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                NavigationLink {
+                    SettingsView()
+                } label: {
+                    Image(systemName: "gearshape")
+                }
+                .accessibilityLabel("设置")
+            }
+        }
         .task {
-            // 首页数据只加载一次；断网时保留已有数据，可下拉/点右上角重试。
+            // 首页数据只加载一次；断网时保留已有数据，可下拉刷新或在错误横幅点「重试」。
             if !model.hasData && !model.loading {
                 await model.load(settings.serverURL)
             }

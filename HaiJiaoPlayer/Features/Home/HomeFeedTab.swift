@@ -43,29 +43,9 @@ struct HomeFeedTab: View {
         }
         .background(HomePalette.screen(scheme).ignoresSafeArea())
         .navigationTitle("海角")
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    Task { await model.load(settings.serverURL) }
-                } label: {
-                    if model.loading {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                }
-                .disabled(model.loading)
-                .accessibilityLabel("刷新")
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                NavigationLink {
-                    SettingsView()
-                } label: {
-                    Image(systemName: "gearshape")
-                }
-                .accessibilityLabel("设置")
-            }
-        }
+        // 注意：这里不再声明 `.toolbar`（设置齿轮在 HomeView 根层）。
+        // Tab 子页的 navigation toolbar 在真机上可能不显示，还会盖掉根层齿轮。
+        // 刷新靠下拉 `.refreshable` 与错误横幅里的「重试」。
         .navigationDestination(item: $randomPost) { post in
             PlayerView(url: post.safeUrl, title: post.title, author: post.author, date: post.date)
         }

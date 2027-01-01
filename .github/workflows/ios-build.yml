@@ -1,15 +1,13 @@
 name: iOS Build
 
 on:
-  workflow_dispatch:      # 手动触发
   push:
-    tags: ['v*']          # 打 tag 自动构建
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
   pull_request:
-  workflow_run:
-    workflows: ["iOS Build"]
-    types: [completed]
 
-# 取消同分支的旧任务，省 macOS runner 额度（公开仓库免费，但仍然省时间）
+# 取消同分支的旧任务，省 macOS runner 时间
 concurrency:
   group: ios-build-${{ github.ref }}
   cancel-in-progress: true
@@ -24,11 +22,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # ---- 选 Xcode：用动态探测，避免 runner 镜像升级后写死的版本失效 ----
-      # 不用 maxim-lobanov/setup-xcode 的理由：它需要维护一份版本→runner 的映射表，
-      # 而 macos-15 镜像里的 Xcode 会滚动升级；直接 `ls /Applications | grep Xcode`
-      # 选最新的，**永远不会因为镜像更新而失效**。若要锁定版本，在下面加一行：
-      #   sudo xcode-select -s /Applications/Xcode_16.4.app
+      # ---- 选 Xcode：动态探测，避免 runner 镜像升级后写死的版本失效 ----
       - name: Select Xcode (dynamic)
         run: |
           set -e
@@ -48,9 +42,8 @@ jobs:
           ls -la HaiJiaoPlayer.xcodeproj
 
       # ---- 纯逻辑单测（URL 清洗 / HTML 解析）----
-      - name: Run unit tests (SwiftPM, Linux 无关的纯逻辑)
-        run: |
-          swift test
+      - name: Run unit tests (SwiftPM)
+        run: swift test
 
       - name: Build (simulator, unsigned smoke test)
         run: |
@@ -60,7 +53,6 @@ jobs:
             -destination 'generic/platform=iOS Simulator' \
             CODE_SIGNING_ALLOWED=NO build \
             | tee /tmp/build-sim.log
-          # 失败时把日志尾巴打出来，方便在 Actions 页面直接看
           if [ ${PIPESTATUS[0]} -ne 0 ]; then tail -80 /tmp/build-sim.log; exit 1; fi
 
       - name: Archive (unsigned)
@@ -87,13 +79,14 @@ jobs:
           if [ ${PIPESTATUS[0]} -ne 0 ]; then tail -60 /tmp/export.log; exit 1; fi
           ls -la build/ipa
 
-      # 没有 ExportOptions 也能拿到 .app：把 Payload 目录打成 zip
-      - name: Package .app as zip (fallback for 全能签)
+      # 没有 ExportOptions 也能拿到 .app：把 Payload 目录打成 zip（全能签可用）
+      - name: Package .app as zip (fallback)
         if: always()
         run: |
           set -e
-          APP=$(find build/HaiJiaoPlayer.xcarchive/Products -name "*.app" -maxdepth 3 | head -1)
+          APP=$(find build/HaiJiaoPlayer.xcarchive/Products -name "*.app" -maxdepth 3 2>/dev/null | head -1)
           if [ -n "$APP" ]; then
+            rm -rf build/Payload
             mkdir -p build/Payload
             cp -R "$APP" build/Payload/
             (cd build && ditto -c -k --keepParent Payload HaiJiaoPlayer-app.zip)

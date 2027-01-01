@@ -293,7 +293,7 @@ final class ViewHistoryMathTests: XCTestCase {
 
     // MARK: - 完整流程
 
-    /// 旧续播进度 → 本次起播补旧记录 + 追加新会话 → 播放中只升不降 → 第三次播放继续追加
+    /// 旧续播进度 → 本次起播补旧记录 + 追加新会话 → 播放中只升不降 → 再次播放继续追加（seq=2 不覆盖旧会话）
     func testLegacyProgressThenPlaySessionsFlow() {
         // 1) 旧版本（安卓 1.1.0 / iOS 1.0.x）只存了续播进度 30s / 60s
         let legacyPercent = sessionPercent(positionMs: 30_000, durationMs: 60_000)
@@ -305,7 +305,8 @@ final class ViewHistoryMathTests: XCTestCase {
         var stored = appendVideoSession(displayed, at: 1_000, percent: 0)
         XCTAssertEqual(stored.map(\.seq), [0, 1])
 
-        // 旧记录 null 次数再开 → 2 次
+        // 旧记录 null 次数再开 → 观看次数 2 次（注意：次数 2 ≠ 会话标签「第2次」，
+        // 会话标签只跟 seq 走 —— 旧记录是 seq=0「旧记录」，本次是 seq=1「第1次」）
         let count2 = nextViewCount(stored: nil, existedBefore: true)
         XCTAssertEqual(count2, 2)
 
@@ -315,9 +316,9 @@ final class ViewHistoryMathTests: XCTestCase {
         stored = mergeVideoSessionPercent(stored, seq: 1, percent: nil)
         XCTAssertEqual(stored.last?.percent, 12)
         XCTAssertEqual(videoSessionChip(stored[0]), "旧记录 50%")
-        XCTAssertEqual(videoSessionChip(stored[1]), "第2次 12%")
+        XCTAssertEqual(videoSessionChip(stored[1]), "第1次 12%")
 
-        // 4) 第三次播放：追加 seq=2，不覆盖第 2 次的 12%
+        // 4) 再次播放：追加 seq=2，不覆盖本次（seq=1 / 第1次）的 12%
         stored = appendVideoSession(stored, at: 2_000, percent: 0)
         XCTAssertEqual(stored.map(\.seq), [0, 1, 2])
         XCTAssertEqual(stored[1].percent, 12)

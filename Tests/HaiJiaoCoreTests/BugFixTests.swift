@@ -18,12 +18,12 @@ final class BugFixTests: XCTestCase {
     ///
     /// `id` 本身就是 `"作者 序号 标题"`，所以作者名会出现两遍 —— 这与服务端真实路径一致。
     func testDailyPostPathFollowsAndroidFormat() {
-        let path = DailyPostResolver.postPath(author: "姐姐的温柔让我沉醉",
-                                              id: "姐姐的温柔让我沉醉 114 视频 去找姐姐")
+        let path = DailyPostResolver.postPath(author: "示例作者",
+                                              id: "示例作者 101 示例视频 示例标题")
         XCTAssertTrue(path.hasPrefix("/%E5%B8%96%E5%AD%90/"), path)
         XCTAssertTrue(path.hasSuffix(".html"), path)
         // 作者被编码且出现两次
-        let authorEnc = "%E5%A7%90%E5%A7%90%E7%9A%84%E6%B8%A9%E6%9F%94%E8%AE%A9%E6%88%91%E6%B2%89%E9%86%89"
+        let authorEnc = "%E7%A4%BA%E4%BE%8B%E4%BD%9C%E8%80%85"
         XCTAssertEqual(path.components(separatedBy: authorEnc).count - 1, 2, path)
         // 空格必须编码成 %20（不是 +）
         XCTAssertFalse(path.contains(" "), path)
@@ -34,11 +34,11 @@ final class BugFixTests: XCTestCase {
     /// `UrlSanitizer.fix()` 之后必须变成完全编码的合法 URL。
     func testDailyPostUrlIsSanitizedAndOpenable() {
         // 服务端 /api/posts 里 daily.post_url 的真实形态
-        let raw = "http://192.168.8.210:18765/帖子/%E6%88%91%E6%98%AF%E5%A5%B6%E6%B0%94%E8%8D%89%E8%8E%93/x.html"
-        let post = Post(id: "我是奶气草莓 115 标题", author: "我是奶气草莓",
-                        title: "115 标题", date: "2025-10-03",
+        let raw = "http://travel.example.invalid:18765/帖子/%E7%A4%BA%E4%BE%8B%E4%BD%9C%E8%80%85/x.html"
+        let post = Post(id: "示例作者 115 示例标题", author: "示例作者",
+                        title: "115 示例标题", date: "2025-10-03",
                         hasVideo: true, url: "", postUrl: raw)
-        let fixed = DailyPostResolver.normalize(post, baseUrl: "http://192.168.8.210:18765/")
+        let fixed = DailyPostResolver.normalize(post, baseUrl: "http://travel.example.invalid:18765/")
 
         // 裸中文必须被编码掉
         XCTAssertFalse(fixed.postUrl.contains("/帖子/"), fixed.postUrl)
@@ -51,19 +51,19 @@ final class BugFixTests: XCTestCase {
 
     /// 服务端 `posts[].post_url` 是**双前缀**（实测）→ 必须去重。
     func testDailyPostUrlStripsDuplicatePrefix() {
-        let raw = "http://192.168.8.210:18765http://192.168.8.210:18765/%E5%B8%96%E5%AD%90/x.html"
+        let raw = "http://travel.example.invalid:18765http://travel.example.invalid:18765/%E5%B8%96%E5%AD%90/x.html"
         let post = Post(id: "a b", author: "作者", title: "t", date: "", postUrl: raw)
-        let fixed = DailyPostResolver.normalize(post, baseUrl: "http://192.168.8.210:18765/")
+        let fixed = DailyPostResolver.normalize(post, baseUrl: "http://travel.example.invalid:18765/")
         XCTAssertEqual(fixed.postUrl.components(separatedBy: "://").count - 1, 1, fixed.postUrl)
-        XCTAssertTrue(fixed.postUrl.hasPrefix("http://192.168.8.210:18765/"), fixed.postUrl)
+        XCTAssertTrue(fixed.postUrl.hasPrefix("http://travel.example.invalid:18765/"), fixed.postUrl)
     }
 
     /// `post_url` 缺失时，按安卓版约定自己拼 `/帖子/{author}/{id}.html`。
     func testDailyPostUrlIsSynthesizedWhenMissing() {
-        let post = Post(id: "姐姐的温柔让我沉醉 114 视频 去找姐姐",
-                        author: "姐姐的温柔让我沉醉", title: "114 视频 去找姐姐",
+        let post = Post(id: "示例作者 101 示例视频 示例标题",
+                        author: "示例作者", title: "101 示例视频 示例标题",
                         date: "2026-12-31", hasVideo: true, url: "", postUrl: "")
-        let fixed = DailyPostResolver.normalize(post, baseUrl: "http://192.168.8.210:18765/")
+        let fixed = DailyPostResolver.normalize(post, baseUrl: "http://travel.example.invalid:18765/")
         XCTAssertFalse(fixed.postUrl.isEmpty)
         XCTAssertTrue(fixed.postUrl.hasSuffix(".html"), fixed.postUrl)
         XCTAssertTrue(fixed.postUrl.contains("%E5%B8%96%E5%AD%90"), fixed.postUrl)
@@ -72,18 +72,18 @@ final class BugFixTests: XCTestCase {
 
     /// 标题为空时用 id 兜底（详情页导航标题不至于空白）。
     func testDailyTitleFallsBackToId() {
-        let post = Post(id: "作者 1 标题", author: "作者", title: "", date: "",
-                        postUrl: "http://h/%E5%B8%96%E5%AD%90/x.html")
-        let fixed = DailyPostResolver.normalize(post, baseUrl: "http://h/")
-        XCTAssertEqual(fixed.title, "作者 1 标题")
+        let post = Post(id: "示例作者 1 示例标题", author: "作者", title: "", date: "",
+                        postUrl: "https://media.example.invalid/%E5%B8%96%E5%AD%90/x.html")
+        let fixed = DailyPostResolver.normalize(post, baseUrl: "https://media.example.invalid/")
+        XCTAssertEqual(fixed.title, "示例作者 1 示例标题")
     }
 
     /// 作者为空时，从帖子页地址的第 2 段反解出来。
     func testDailyAuthorRecoveredFromPostUrl() {
-        let post = Post(id: "", author: "", title: "标题", date: "",
-                        postUrl: "http://192.168.8.210:18765/%E5%B8%96%E5%AD%90/%E6%88%91%E6%98%AF%E5%A5%B6%E6%B0%94%E8%8D%89%E8%8E%93/x.html")
-        let fixed = DailyPostResolver.normalize(post, baseUrl: "http://192.168.8.210:18765/")
-        XCTAssertEqual(fixed.author, "我是奶气草莓")
+        let post = Post(id: "", author: "", title: "示例标题", date: "",
+                        postUrl: "http://travel.example.invalid:18765/%E5%B8%96%E5%AD%90/%E7%A4%BA%E4%BE%8B%E4%BD%9C%E8%80%85/x.html")
+        let fixed = DailyPostResolver.normalize(post, baseUrl: "http://travel.example.invalid:18765/")
+        XCTAssertEqual(fixed.author, "示例作者")
         XCTAssertFalse(fixed.id.isEmpty)
     }
 
@@ -91,7 +91,7 @@ final class BugFixTests: XCTestCase {
     func testDailyWithoutAnyUrlIsNotOpenable() {
         let post = Post(id: "", author: "", title: "", date: "")
         XCTAssertFalse(DailyPostResolver.isDetailOpenable(
-            DailyPostResolver.normalize(post, baseUrl: "http://192.168.8.210:18765/")))
+            DailyPostResolver.normalize(post, baseUrl: "http://travel.example.invalid:18765/")))
     }
 
     // MARK: - Bug 2：返回后还在播

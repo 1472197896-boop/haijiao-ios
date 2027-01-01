@@ -1,0 +1,453 @@
+import SwiftUI
+
+/// 历史 tab：继续观看 / 阅读历史。
+/// 长按任意条目进入多选模式：顶栏变成「已选 N 项」+ 删除 + 取消，可一次删多条。
+/// 删除只影响历史（和播放进度），**不动收藏**。
+@MainActor
+struct HomeHistoryTab: View {
+
+    @ObservedObject var model: HomeViewModel
+    @Binding var tab: HomeTab
+    let toast: @MainActor (String) -> Void
+
+    @EnvironmentObject private var settings: AppSettings
+    @EnvironmentObject private var progressStore: PlayProgressStore
+    @Environment(\.colorScheme) private var scheme
+    @ObservedObject private var library = LibraryStore.shared
+
+    enum HistorySegment: String, CaseIterable, Identifiable, Hashable {
+        case watching
+        case reading
+
+        var id: String { rawValue }
+
+        var label: String {
+            switch self {
+            case .watching: return "继续观看"
+            case .reading: return "阅读历史"
+            }
+        }
+    }
+
+    @State private var segment: HistorySegment = .watching
+    @State private var selecting = false
+    @State private var selected: Set<String> = []
+    @State private var postTarget: PostTarget?
+    @State private var playTarget: PlayTarget?
+
+    var body: some View {
+        GeometryReader { geo in
+            let columns = HomeCatalog.columnCount(forWidth: Double(geo.size.width))
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    Picker("历史", selection: $segment) {
+                        ForEach(HistorySegment.allCases) { item in
+                            Text(item.label).tag(item)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: segment) { _, _ in exitSelection() }
+
+                    if settings.incognito {
+                        incognitoState
+                    } else {
+                        switch segment {
+                        case .watching:
+                            watchingSection(columns: columns)
+                        case .reading:
+                            readingSection(columns: columns)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+                .padding(.bottom, 28)
+            }
+        }
+        .background(HomePalette.screen(scheme).ignoresSafeArea())
+        .navigationTitle(selecting ? "已选 \(selected.count) 项" : "历史")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if selecting {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        exitSelection()
+                    } label: {
+                        Text("取消")
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(role: .destructive) {
+                        deleteSelected()
+                    } label: {
+                        Text("删除")
+                    }
+                    .disabled(selected.isEmpty)
+                }
+            }
+        }
+        .onDisappear { exitSelection() }
+        .navigationDestination(item: $postTarget) { target in
+            PostDetailView(post: target.post, sequence: target.sequence)
+        }
+        .navigationDestination(item: $playTarget) { target in
+            PlayerView(url: target.url, title: target.title, author: target.author, date: target.date)
+        }
+    }
+
+    // MARK: - 无痕空态
+
+    private var incognitoState: some View {
+        HomeEmptyState(icon: "eye.slash",
+                       title: "无痕模式已开启",
+                       detail: "历史记录和观看进度已隐藏；你手动收藏的内容仍然保留。",
+                       actionLabel: "查看收藏",
+                       action: { tab = .saved })
+    }
+
+    // MARK: - 继续观看
+
+    @ViewBuilder private func watchingSection(columns: Int) -> some View {
+        let rows = watchRows
+        if rows.isEmpty {
+            HomeEmptyState(icon: "play.circle",
+                           title: "还没有观看进度",
+                           detail: "播放过的视频会出现在这里，可以从上次的位置继续。",
+                           actionLabel: "去首页看看",
+                           action: { tab = .home })
+        } else {
+            if !selecting {
+                Text("共 \(rows.count) 条 · 长按可多选删除")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            LazyVGrid(columns: homeGridColumns(columns), alignment: .leading, spacing: 12) {
+                ForEach(rows.indices, id: \.self) { index in
+                    let row = rows[index]
+                    WatchCard(row: row,
+                              selecting: selecting,
+                              isSelected: selected.contains(row.id),
+                              onTap: { tapWatch(row) },
+                              onLongPress: { longPress(row.id) })
+                }
+            }
+        }
+    }
+
+    /// 继续观看列表：数据来自 `PlayProgressStore.recent(limit: 50)`，
+    /// 标题从目录里找，次数/各次会话来自 `LibraryStore`。
+    private var watchRows: [WatchRow] {
+        let recent = progressStore.recent(limit: 50).filter { !$0.url.isEmpty }
+        var seen = Set<String>()
+        var rows: [WatchRow] = []
+        for item in recent {
+            let key = Post(url: item.url).videoHistoryKey
+            if key.isEmpty || seen.contains(key) { continue }
+            seen.insert(key)
+            let percent = sessionPercent(positionMs: item.positionMs, durationMs: item.durationMs)
+            let sessions = displayVideoSessions(stored: library.videoSessions(for: item.url),
+                                               legacyPercent: percent,
+                                               hasProgress: true)
+            let views = library.videoCounts()[key] ?? displayViewCount(nil)
+            let post = HomeCatalog.videoPost(for: item.url,
+                                             in: model.posts,
+                                             videos: model.videos,
+                                             daily: model.dailyPost)
+            let title = HomeCatalog.playTitle(url: item.url,
+                                              in: model.posts,
+                                              videos: model.videos,
+                                              daily: model.dailyPost)
+            rows.append(WatchRow(id: key,
+                                 url: item.url,
+                                 title: title,
+                                 author: post?.author ?? "",
+                                 date: post?.date ?? "",
+                                 percent: percent,
+                                 finished: item.finished,
+                                 views: views,
+                                 sessions: sessions))
+        }
+        return rows
+    }
+
+    // MARK: - 阅读历史
+
+    @ViewBuilder private func readingSection(columns: Int) -> some View {
+        let rows = readRows
+        if rows.isEmpty {
+            HomeEmptyState(icon: "book",
+                           title: "还没有阅读记录",
+                           detail: "读过的帖子会记录在这里，方便回看。",
+                           actionLabel: "去首页看看",
+                           action: { tab = .home })
+        } else {
+            if !selecting {
+                Text("共 \(rows.count) 篇 · 长按可多选删除")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            LazyVGrid(columns: homeGridColumns(columns), alignment: .leading, spacing: 12) {
+                ForEach(rows.indices, id: \.self) { index in
+                    let row = rows[index]
+                    ReadCard(row: row,
+                             selecting: selecting,
+                             isSelected: selected.contains(row.id),
+                             onTap: { tapRead(row) },
+                             onLongPress: { longPress(row.id) })
+                }
+            }
+        }
+    }
+
+    private var readRows: [ReadRow] {
+        let counts = library.readCounts()
+        return library.history().map { saved in
+            let post = HomeCatalog.restore(saved, in: model.posts)
+            let key = post.historyKey
+            let views = counts[key] ?? displayViewCount(nil)
+            return ReadRow(id: key.isEmpty ? post.postUrl : key, post: post, views: views)
+        }
+    }
+
+    // MARK: - 交互
+
+    private func enterSelection(_ id: String) {
+        guard !id.isEmpty else { return }
+        selecting = true
+        selected = [id]
+    }
+
+    private func toggle(_ id: String) {
+        guard !id.isEmpty else { return }
+        if selected.contains(id) {
+            selected.remove(id)
+        } else {
+            selected.insert(id)
+        }
+    }
+
+    private func exitSelection() {
+        selecting = false
+        selected = []
+    }
+
+    private func tapWatch(_ row: WatchRow) {
+        if selecting {
+            toggle(row.id)
+        } else {
+            playTarget = PlayTarget(url: row.url, title: row.title, author: row.author, date: row.date)
+        }
+    }
+
+    private func tapRead(_ row: ReadRow) {
+        if selecting {
+            toggle(row.id)
+        } else {
+            postTarget = PostTarget(post: row.post, sequence: readRows.map { $0.post })
+        }
+    }
+
+    private func longPress(_ id: String) {
+        if selecting {
+            toggle(id)
+        } else {
+            enterSelection(id)
+        }
+    }
+
+    private func deleteSelected() {
+        let picked = selected
+        if picked.isEmpty {
+            exitSelection()
+            return
+        }
+        if segment == .watching {
+            let rows = watchRows.filter { picked.contains($0.id) }
+            for row in rows {
+                library.deleteVideoRecord(row.url)
+            }
+            exitSelection()
+            toast("已删除 \(rows.count) 条观看记录")
+        } else {
+            let rows = readRows.filter { picked.contains($0.id) }
+            for row in rows {
+                library.removeRead(row.post)
+            }
+            exitSelection()
+            toast("已删除 \(rows.count) 条阅读记录")
+        }
+    }
+}
+
+// MARK: - 行模型
+
+struct WatchRow {
+    let id: String
+    let url: String
+    let title: String
+    let author: String
+    let date: String
+    let percent: Int?
+    let finished: Bool
+    let views: Int
+    let sessions: [VideoSession]
+}
+
+struct ReadRow {
+    let id: String
+    let post: Post
+    let views: Int
+}
+
+/// 播放页目标（程序化跳转用）
+struct PlayTarget: Identifiable, Hashable {
+    let id = UUID()
+    let url: String
+    let title: String
+    let author: String
+    let date: String
+}
+
+/// 帖子详情目标（带上一篇/下一篇顺序）
+struct PostTarget: Identifiable, Hashable {
+    let id = UUID()
+    let post: Post
+    let sequence: [Post]
+}
+
+// MARK: - 卡片
+
+/// 继续观看卡片：标题 + 最新进度 + 已看次数 + 每次观看进度 chips
+@MainActor
+struct WatchCard: View {
+
+    let row: WatchRow
+    let selecting: Bool
+    let isSelected: Bool
+    let onTap: () -> Void
+    let onLongPress: () -> Void
+
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                if selecting {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.body)
+                        .foregroundStyle(isSelected ? HomePalette.accent(scheme) : Color.secondary)
+                }
+                Text(row.title)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: 8) {
+                Text(progressText)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Text("已看 \(row.views) 次")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(HomePalette.accent(scheme))
+            }
+
+            if let percent = row.percent {
+                ProgressView(value: Double(percent), total: 100)
+                    .tint(HomePalette.accent(scheme))
+            }
+
+            if !row.sessions.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(row.sessions) { session in
+                            Text(videoSessionChip(session))
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(session.seq == latestSeq ? Color.white : Color.secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(
+                                    Capsule().fill(session.seq == latestSeq
+                                                   ? HomePalette.accent(scheme)
+                                                   : HomePalette.accentSoft(scheme))
+                                )
+                                .fixedSize()
+                        }
+                    }
+                }
+            }
+        }
+        .homeCard(scheme, radius: 16, selected: isSelected)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onTap)
+        .onLongPressGesture(minimumDuration: 0.45, perform: onLongPress)
+    }
+
+    private var latestSeq: Int {
+        row.sessions.map { $0.seq }.max() ?? 0
+    }
+
+    private var progressText: String {
+        guard let percent = row.percent else { return "继续观看" }
+        if row.finished { return "已看完" }
+        return "已看 \(percent)%"
+    }
+}
+
+/// 阅读历史卡片：标题 + 日期/作者 + 已读次数
+@MainActor
+struct ReadCard: View {
+
+    let row: ReadRow
+    let selecting: Bool
+    let isSelected: Bool
+    let onTap: () -> Void
+    let onLongPress: () -> Void
+
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 8) {
+                if selecting {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.body)
+                        .foregroundStyle(isSelected ? HomePalette.accent(scheme) : Color.secondary)
+                }
+                Text(HomeCatalog.displayTitle(row.post))
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: 6) {
+                if row.post.showsVideoBadge {
+                    HomeBadge(text: "视频", icon: "play.circle.fill")
+                }
+                if !row.post.date.isEmpty {
+                    Text(row.post.shortDate)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Text("已读 \(row.views) 次")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(HomePalette.accent(scheme))
+            }
+
+            if !row.post.author.isEmpty {
+                Text(row.post.author)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .homeCard(scheme, radius: 16, selected: isSelected)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onTap)
+        .onLongPressGesture(minimumDuration: 0.45, perform: onLongPress)
+    }
+}

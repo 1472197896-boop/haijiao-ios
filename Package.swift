@@ -23,6 +23,11 @@ let package = Package(
                 "Core/PlaybackSpeedMachine.swift",
                 "Core/PlayerTeardownPlan.swift",
                 "Core/DailyPostResolver.swift",
+                // 1.1.0 新增的纯逻辑（只 import Foundation，Linux 可测）
+                "Core/ViewHistoryMath.swift",
+                "Core/HomeCatalog.swift",
+                "Core/ReaderMath.swift",
+                "Core/PlayerGestureState.swift",
                 "Networking/UrlSanitizer.swift",
                 "Networking/PostContentParser.swift",
                 "Networking/APIClient.swift",

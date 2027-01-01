@@ -1,81 +1,28 @@
 import SwiftUI
 import UIKit
 import AVFoundation
+import AVKit
 import MediaPlayer
-
-/// 播放器手势的**纯逻辑**（无 UI 依赖，可单测）。
-///
-/// 直译自安卓版 `ui/player/GestureMath.kt`。
-/// 关键（安卓端踩过的坑）：
-///  - 快进/快退必须用**累计位移**，不是每帧增量
-///  - 亮度/音量必须用**起始值 + 累计位移/屏高**
-public enum GestureMath {
-
-    /// 整屏宽 = 90 秒（对齐安卓版 SEEK_SECONDS_PER_SCREEN）
-    public static let seekSecondsPerScreen: Double = 90
-
-    /// 超过这个距离才算拖动（避免误判成点击）
-    public static let touchSlop: Double = 18
-
-    public enum DragMode { case none, seek, brightness, volume }
-
-    /// 由位移判断拖动方向
-    public static func resolveMode(totalDx: Double, totalDy: Double,
-                                   startX: Double, screenWidth: Double) -> DragMode {
-        if abs(totalDx) <= touchSlop && abs(totalDy) <= touchSlop { return .none }
-        if abs(totalDx) > abs(totalDy) { return .seek }
-        return startX < screenWidth / 2 ? .brightness : .volume
-    }
-
-    /// 快进/快退的目标位置（用累计位移）
-    public static func seekTargetMs(basePositionMs: Int64, totalDx: Double,
-                                    screenWidth: Double) -> Int64 {
-        guard screenWidth > 0 else { return basePositionMs }
-        let msPerPx = seekSecondsPerScreen * 1000 / screenWidth
-        let offsetMs = Int64((totalDx * msPerPx).rounded())
-        return max(0, basePositionMs + offsetMs)
-    }
-
-    /// 快进/快退的提示秒数
-    public static func seekFeedbackSeconds(totalDx: Double, screenWidth: Double) -> Int {
-        guard screenWidth > 0 else { return 0 }
-        let msPerPx = seekSecondsPerScreen * 1000 / screenWidth
-        return Int((totalDx * msPerPx / 1000).rounded())
-    }
-
-    /// 亮度：起始值 + 累计纵向位移/屏高（向下拖变暗）
-    public static func brightness(startValue: Double, totalDy: Double, screenHeight: Double) -> Double {
-        guard screenHeight > 0 else { return startValue }
-        return min(max(startValue - totalDy / screenHeight, 0.01), 1)
-    }
-
-    /// 音量：起始值 + 累计纵向位移/屏高
-    public static func volume(startValue: Double, totalDy: Double, screenHeight: Double) -> Double {
-        guard screenHeight > 0 else { return startValue }
-        return min(max(startValue - totalDy / screenHeight, 0), 1)
-    }
-
-    /// 双击分区：最左 1/4 快退、最右 1/4 快进、中间 1/2 播放/暂停
-    /// 边缘宽度最多 360pt（对齐安卓版的 dp 限制）
-    public enum TapAction { case seekBack, seekForward, playPause }
-
-    public static func tapAction(x: Double, screenWidth: Double) -> TapAction {
-        let edge = min(screenWidth / 4, 360)
-        if x < edge { return .seekBack }
-        if x > screenWidth - edge { return .seekForward }
-        return .playPause
-    }
-}
+import Combine
 
 /// 倍速选项（对齐安卓版：0.5 / 0.75 / 1 / 1.25 / 1.5 / 2 / 3）
 public let PlaybackSpeeds: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0]
 
 /// 视频播放页。
 ///
-/// **手势全部自绘**，不用 `AVPlayerViewController`：
-/// `AVPlayerViewController` 自带单击/双击/上下滑(亮度/音量)手势，会和我们要的
-/// "左右滑快进 + 双击分区 ±10s + 长按 2x" **直接冲突**（两个手势识别器同时存在时，
-/// 系统的会先吞掉事件）。所以用 `AVPlayerLayer`（UIViewRepresentable）+ 自定义 overlay。
+/// **手势全部自绘**，不用 `AVPlayerViewController`：它自带的手势会和我们要的
+/// "左右滑快进 + 双击分区 ±10s + 长按临时倍速" 冲突（两个识别器同时存在时系统的会先吞事件）。
+/// 所以用 `AVPlayerLayer`（UIViewRepresentable）+ 自定义 overlay。
+///
+/// 手势的**纯逻辑**都在 `Core/PlayerGestureState.swift`（可 Linux 单测）：
+///  - 拖动进度 / 拖进度条只显示预览，松手才真正 seek **一次**；取消（系统打断）不 seek
+///  - 亮度 / 音量从拖动开始那一刻的**真实值**累计
+///  - 长按临时倍速读 `AppSettings.holdSpeed`（默认 2×，1...4），松手 / 取消 / 暂停 / 结束 /
+///    进后台 / 退页一律恢复用户原倍速
+///  - 锁定后一次点击只显示解锁按钮，再点才解锁
+///
+/// 1.1.0 新增：观看记录（次数 / 每次最大进度）、无痕不记不续播、收藏视频、手动小窗（PiP）、
+/// 手动横竖屏 + 自动旋转标志、画面适应/填充切换。
 @MainActor
 public struct PlayerView: View {
 
@@ -87,23 +34,36 @@ public struct PlayerView: View {
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
-
+    @ObservedObject private var library = LibraryStore.shared
     @StateObject private var model: PlayerViewModel
+    @StateObject private var pip = PlayerPiPController()
 
-    // ---- 手势状态 ----
-    @State private var dragMode: GestureMath.DragMode = .none
-    @State private var startBrightness: Double = -1
-    @State private var startVolume: Double = -1
-    @State private var basePositionMs: Int64 = 0
-    @State private var lastTapTime: Date = .distantPast
-    @State private var lastTapAction: GestureMath.TapAction = .playPause
-    @State private var pendingSingleTap: Task<Void, Never>?
+    // ---- 手势状态机（纯逻辑在 Core/PlayerGestureState.swift）----
+    @State private var gesture = PlayerGestureState()
+    @GestureState private var dragActive = false
+    @GestureState private var holdActive = false
+    /// 拖动真正开始那一刻读到的真实起点（只读一次，之后按累计位移算）
+    @State private var dragStartBrightness: Double = 0.5
+    @State private var dragStartVolume: Double = 0.5
+    @State private var dragStartPositionMs: Int64 = 0
+    /// 拖动代号：每次新拖动 +1，用来防止"迟到的取消检查"误伤下一次拖动
+    @State private var dragGeneration: Int = 0
+
+    // ---- UI 状态 ----
     @State private var showControls = true
-    @State private var showSpeedMenu = false
-    @GestureState private var holdingForSpeed = false
-    @GestureState private var dragging = false
+    /// 拖动进度条时的本地预览值（松手才 seek 一次，避免每帧 seek）
+    @State private var sliderValue: Double?
+    @State private var lastTapX: Double = 0
+    @State private var fillVideo = false
+    @State private var toast: String?
+    /// 自动旋转关闭时，用户手动指定的方向（尽量保持）
+    @State private var manualOrientation: UIInterfaceOrientationMask?
+    /// 进页面时记下的自动旋转开关（`onDisappear` 里不再去碰 EnvironmentObject）
+    @State private var autoRotateEnabled = false
+    @State private var pendingSingleTap: Task<Void, Never>?
     @State private var hideTask: Task<Void, Never>?
     @State private var feedbackTask: Task<Void, Never>?
+    @State private var toastTask: Task<Void, Never>?
 
     public init(url: String, title: String, author: String = "", date: String = "") {
         self.url = url
@@ -117,246 +77,476 @@ public struct PlayerView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            // ---- 视频画面 ----
-            PlayerLayerView(player: model.player)
+            // ---- 视频画面（AVPlayerLayer；小窗也用同一个 layer）----
+            PlayerLayerView(player: model.player, pip: pip, fill: fillVideo)
                 .ignoresSafeArea()
 
-            // ---- 手势层 ----
-            Color.clear
-                .contentShape(Rectangle())
-                .gesture(dragGesture)
-                .simultaneousGesture(magnifyGesture)
-                .onTapGesture(count: 2, coordinateSpace: .local) { location in
-                    lastTapX = Double(location.x)
-                    handleDoubleTap()
-                }
-                .onTapGesture { handleSingleTap() }
+            // ---- 手势层（单击 / 双击 / 拖动 / 长按）----
+            gestureLayer
 
-            // ---- 快进/快退反馈 ----
-            if let fb = model.seekFeedback {
-                Text(fb >= 0 ? "+\(fb)s" : "\(fb)s")
-                    .font(.system(size: 32, weight: .bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 18).padding(.vertical, 10)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.55)))
+            // ---- 拖动预览 / 长按倍速 / 亮度音量 / 缓冲 / 错误 ----
+            overlays
+
+            // ---- 提示条 ----
+            if let toast = toast {
+                toastView(toast)
             }
 
-            // ---- 长按 2x 提示 ----
-            if model.longPress2x {
-                Text("2x").font(.system(size: 28, weight: .bold)).foregroundStyle(.white)
-                    .padding(.horizontal, 16).padding(.vertical, 8)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.5)))
+            // ---- 控制栏（锁定后一律隐藏）----
+            if showControls && !gesture.lock.isLocked {
+                controlLayer
             }
 
-            // ---- 亮度 / 音量 指示 ----
-            if let ind = model.indicator {
-                VStack(spacing: 6) {
-                    Text(ind.label).font(.caption).foregroundStyle(.white)
-                    GeometryReader { geo in
-                        ZStack(alignment: .bottom) {
-                            RoundedRectangle(cornerRadius: 3).fill(Color.white.opacity(0.25))
-                            RoundedRectangle(cornerRadius: 3).fill(Color.white)
-                                .frame(height: geo.size.height * ind.value)
-                        }
-                        .frame(width: 6)
-                    }
-                    .frame(height: 120)
-                    Text("\(Int(ind.value * 100))%").font(.caption).foregroundStyle(.white)
-                }
-                .padding(.horizontal, 10).padding(.vertical, 12)
-                .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.55)))
-                .frame(maxWidth: .infinity, alignment: ind.label == "亮度" ? .leading : .trailing)
-                .padding(.horizontal, 44)
-            }
-
-            // ---- 缓冲 ----
-            if model.isBuffering {
-                ProgressView().tint(.white)
-            }
-
-            // ---- 错误 ----
-            if let err = model.errorMessage {
-                VStack(spacing: 8) {
-                    Text("播放失败").font(.headline).foregroundStyle(.white)
-                    Text(err).font(.caption).foregroundStyle(.gray)
-                }
-                .padding(24)
-                .background(RoundedRectangle(cornerRadius: 12).fill(Color.black.opacity(0.8)))
-            }
-
-            // ---- 控制栏 ----
-            if showControls {
-                VStack {
-                    topBar
-                    Spacer()
-                    bottomBar
-                }
-                .transition(.opacity)
-            }
+            // ---- 锁定按钮 / 解锁按钮 ----
+            lockLayer
         }
         .statusBarHidden(true)
         .navigationBarBackButtonHidden(true)
+        .background(Color.black)
         .task {
             model.attach(settings: settings)
+            autoRotateEnabled = settings.autoRotate
+            UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+            applyOrientationOnEnter(autoRotate: autoRotateEnabled)
             await model.play()
         }
-        .onChange(of: holdingForSpeed) { _, held in
-            model.setLongPress2x(held && scenePhase == .active && dragMode == .none)
+        .onChange(of: holdActive) { _, held in
+            handleHoldActiveChange(held)
         }
-        .onChange(of: dragging) { _, active in
-            if !active { finishDrag() }
-        }
-        .onDisappear {
-            pendingSingleTap?.cancel()
-            hideTask?.cancel()
-            feedbackTask?.cancel()
-            finishDrag()
-            model.persistNow()
-            model.teardown()
+        .onChange(of: dragActive) { _, active in
+            handleDragActiveChange(active)
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active {
-                model.setLongPress2x(false)
-                finishDrag()
-                model.persistNow()
-            }
+            handleScenePhaseChange(phase)
         }
+        .onChange(of: pip.message) { _, message in
+            guard message != nil else { return }
+            if let message = message { showToast(message) }
+            pip.clearMessage()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+            handleDeviceRotation()
+        }
+        .onDisappear {
+            cleanupOnDisappear()
+        }
+    }
+
+    // MARK: - 覆盖层
+
+    @ViewBuilder private var overlays: some View {
+        // 快进/快退：拖动中只显示预览目标（不 seek），松手才真正 seek 一次
+        if gesture.drag.mode == .seek {
+            seekPill(targetMs: gesture.drag.previewPositionMs,
+                     deltaSeconds: gesture.drag.previewFeedbackSeconds,
+                     compact: false)
+                .allowsHitTesting(false)
+        } else if let feedback = model.seekFeedback {
+            seekPill(targetMs: nil, deltaSeconds: feedback, compact: true)
+                .allowsHitTesting(false)
+        }
+
+        // 长按临时倍速：显示**真实倍速**（如 "2×"）
+        if model.longPress2x {
+            HStack(spacing: 6) {
+                Image(systemName: "forward.fill")
+                Text(model.holdSpeedLabel)
+            }
+            .font(.system(size: 24, weight: .bold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 16).padding(.vertical, 8)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.5)))
+            .allowsHitTesting(false)
+        }
+
+        // 亮度 / 音量指示
+        if let indicator = model.indicator {
+            indicatorOverlay(label: indicator.label, value: indicator.value)
+                .allowsHitTesting(false)
+        }
+
+        // 缓冲
+        if model.isBuffering {
+            ProgressView().tint(.white)
+        }
+
+        // 错误
+        if let error = model.errorMessage {
+            VStack(spacing: 8) {
+                Text("播放失败").font(.headline).foregroundStyle(.white)
+                Text(error).font(.caption).foregroundStyle(Color.white.opacity(0.7))
+            }
+            .padding(24)
+            .background(RoundedRectangle(cornerRadius: 12).fill(Color.black.opacity(0.8)))
+        }
+    }
+
+    private func seekPill(targetMs: Int64?, deltaSeconds: Int, compact: Bool) -> some View {
+        VStack(spacing: 2) {
+            if let targetMs = targetMs {
+                Text(PlayerGestureMath.timeLabel(targetMs))
+                    .font(.system(size: 26, weight: .bold, design: .rounded))
+            }
+            Text(deltaSeconds >= 0 ? "+\(deltaSeconds)s" : "\(deltaSeconds)s")
+                .font(.system(size: compact ? 30 : 15, weight: .bold))
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 18).padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.black.opacity(0.55)))
+    }
+
+    private func indicatorOverlay(label: String, value: Double) -> some View {
+        VStack(spacing: 6) {
+            Text(label).font(.caption).foregroundStyle(.white)
+            GeometryReader { geo in
+                ZStack(alignment: .bottom) {
+                    RoundedRectangle(cornerRadius: 3).fill(Color.white.opacity(0.25))
+                    RoundedRectangle(cornerRadius: 3).fill(Color.white)
+                        .frame(height: geo.size.height * CGFloat(min(max(value, 0), 1)))
+                }
+                .frame(width: 6)
+            }
+            .frame(height: 120)
+            Text("\(Int((value * 100).rounded()))%").font(.caption).foregroundStyle(.white)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 12)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.55)))
+        .frame(maxWidth: .infinity, alignment: label == "亮度" ? .leading : .trailing)
+        .padding(.horizontal, 44)
+    }
+
+    private func toastView(_ text: String) -> some View {
+        Text(text)
+            .font(.footnote)
+            .foregroundStyle(.white)
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .background(Capsule().fill(Color.black.opacity(0.72)))
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            .padding(.bottom, 130)
+            .allowsHitTesting(false)
+            .transition(.opacity)
+    }
+
+    // MARK: - 手势层
+
+    private var gestureLayer: some View {
+        GeometryReader { geo in
+            Color.clear
+                .contentShape(Rectangle())
+                .gesture(dragGesture(size: geo.size))
+                .simultaneousGesture(longPressGesture)
+                .onTapGesture(count: 2, coordinateSpace: .local) { location in
+                    lastTapX = Double(location.x)
+                    handleDoubleTap(screenWidth: Double(geo.size.width))
+                }
+                .onTapGesture { handleSingleTap() }
+        }
+        .ignoresSafeArea()
     }
 
     // MARK: - 控制栏
 
+    private var controlLayer: some View {
+        VStack(spacing: 0) {
+            topBar
+            Spacer(minLength: 0)
+            bottomBar
+        }
+        .transition(.opacity)
+    }
+
+    private var subtitleText: String {
+        [author, date].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
     private var topBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 4) {
             Button { dismiss() } label: {
-                Image(systemName: "chevron.left").font(.title3).foregroundStyle(.white)
+                Image(systemName: "chevron.left")
+                    .font(.title3)
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
             }
+            .accessibilityLabel("返回")
+
             VStack(alignment: .leading, spacing: 2) {
                 Text(title.isEmpty ? "播放" : title)
-                    .font(.subheadline).foregroundStyle(.white).lineLimit(1)
-                if !author.isEmpty {
-                    Text("\(author) · \(date)").font(.caption).foregroundStyle(.gray).lineLimit(1)
+                    .font(.subheadline)
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                if !subtitleText.isEmpty {
+                    Text(subtitleText)
+                        .font(.caption)
+                        .foregroundStyle(Color.white.opacity(0.65))
+                        .lineLimit(1)
                 }
             }
-            Spacer()
-            Menu {
-                ForEach(PlaybackSpeeds, id: \.self) { s in
-                    Button {
-                        model.setSpeed(s)
-                    } label: {
-                        if abs(s - model.speed) < 0.001 {
-                            Label("\(s)x", systemImage: "checkmark")
-                        } else {
-                            Text("\(s)x")
-                        }
-                    }
-                }
-            } label: {
-                Text("\(model.speed)x")
-                    .font(.subheadline.bold()).foregroundStyle(.white)
-                    .padding(.horizontal, 12).padding(.vertical, 6)
-                    .background(Capsule().fill(Color.white.opacity(0.15)))
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            saveButton
+            pipButton
+            rotateButton
         }
-        .padding(.horizontal, 12).padding(.vertical, 8)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
         .background(Color.black.opacity(0.45))
+    }
+
+    /// 收藏视频（LibraryStore 实时读写；无痕模式收藏也照常可用）
+    private var saveButton: some View {
+        let saved = library.isMediaSaved(model.normalizedURL)
+        return Button {
+            let nowSaved = library.toggleMedia(url: model.normalizedURL,
+                                               title: title.isEmpty ? "视频" : title,
+                                               isVideo: true)
+            showToast(nowSaved ? "已收藏视频" : "已取消收藏")
+            scheduleHideControls()
+        } label: {
+            Image(systemName: saved ? "bookmark.fill" : "bookmark")
+                .font(.title3)
+                .foregroundStyle(saved ? Color.accentColor : Color.white)
+                .frame(width: 34, height: 34)
+        }
+        .accessibilityLabel(saved ? "取消收藏视频" : "收藏视频")
+    }
+
+    /// 小窗按钮：仅在支持 PiP 且未开启无痕 / 屏幕保护时可用，否则给简短提示
+    private var pipButton: some View {
+        Button {
+            togglePiP()
+        } label: {
+            Image(systemName: pip.isActive ? "pip.exit" : "pip.enter")
+                .font(.title3)
+                .foregroundStyle(pipAllowed ? Color.white : Color.white.opacity(0.35))
+                .frame(width: 34, height: 34)
+        }
+        .accessibilityLabel(pip.isActive ? "退出小窗" : "小窗播放")
+    }
+
+    private var pipAllowed: Bool {
+        pip.isSupported && !settings.incognito && !settings.protectScreen
+    }
+
+    private var rotateButton: some View {
+        Button {
+            toggleOrientation()
+        } label: {
+            Image(systemName: "rotate.right")
+                .font(.title3)
+                .foregroundStyle(.white)
+                .frame(width: 34, height: 34)
+        }
+        .accessibilityLabel("横竖屏切换")
     }
 
     private var bottomBar: some View {
         VStack(spacing: 4) {
             if model.durationMs > 0 {
-                Slider(value: Binding(
-                    get: { Double(model.positionMs) },
-                    set: { model.seek(toMs: Int64($0)) }
-                ), in: 0...Double(model.durationMs))
+                Slider(value: sliderBinding,
+                       in: 0...Double(model.durationMs),
+                       onEditingChanged: { editing in sliderEditingChanged(editing) })
+                    .tint(.white)
             }
-            HStack {
-                Text(formatTime(model.positionMs)).font(.caption).foregroundStyle(.white)
-                Spacer()
+            HStack(spacing: 10) {
+                Text(PlayerGestureMath.timeLabel(displayPositionMs))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.white)
+                    .frame(minWidth: 44, alignment: .leading)
+                Spacer(minLength: 0)
                 Button {
                     model.togglePlayPause()
+                    scheduleHideControls()
                 } label: {
                     Image(systemName: model.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.title).foregroundStyle(.white)
+                        .font(.title)
+                        .foregroundStyle(.white)
                 }
-                Spacer()
-                Text(formatTime(model.durationMs)).font(.caption).foregroundStyle(.white)
+                .accessibilityLabel(model.isPlaying ? "暂停" : "播放")
+                Spacer(minLength: 0)
+                Text(PlayerGestureMath.timeLabel(model.durationMs))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.white)
+                    .frame(minWidth: 44, alignment: .trailing)
+                speedMenu
+                aspectButton
             }
         }
-        .padding(.horizontal, 12).padding(.vertical, 6)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
         .background(Color.black.opacity(0.45))
+    }
+
+    /// 进度条：拖动时只更新 `sliderValue`（预览），松手（onEditingChanged(false)）才 seek 一次
+    private var sliderBinding: Binding<Double> {
+        Binding(
+            get: { sliderValue ?? Double(model.positionMs) },
+            set: { newValue in sliderValue = newValue }
+        )
+    }
+
+    private var displayPositionMs: Int64 {
+        if let value = sliderValue { return Int64(value) }
+        return model.positionMs
+    }
+
+    private func sliderEditingChanged(_ editing: Bool) {
+        if editing {
+            hideTask?.cancel()
+            return
+        }
+        guard let value = sliderValue else { return }
+        sliderValue = nil
+        model.seek(toMs: Int64(value))
+        scheduleHideControls()
+    }
+
+    private var speedMenu: some View {
+        Menu {
+            ForEach(PlaybackSpeeds, id: \.self) { value in
+                Button {
+                    model.setSpeed(value)
+                    scheduleHideControls()
+                } label: {
+                    if abs(value - model.speed) < 0.001 {
+                        Label(PlayerGestureMath.speedLabel(value), systemImage: "checkmark")
+                    } else {
+                        Text(PlayerGestureMath.speedLabel(value))
+                    }
+                }
+            }
+            Divider()
+            Button("长按临时 \(model.holdSpeedLabel)") {}.disabled(true)
+        } label: {
+            Text(PlayerGestureMath.speedLabel(model.speed))
+                .font(.subheadline.bold())
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(Capsule().fill(Color.white.opacity(0.15)))
+        }
+        .accessibilityLabel("倍速")
+    }
+
+    /// 画面适应 / 填充切换（附加功能）
+    private var aspectButton: some View {
+        Button {
+            fillVideo.toggle()
+            showToast(fillVideo ? "画面：填充" : "画面：适应")
+            scheduleHideControls()
+        } label: {
+            Image(systemName: fillVideo ? "arrow.down.right.and.arrow.up.left"
+                                        : "arrow.up.left.and.arrow.down.right")
+                .font(.subheadline.bold())
+                .foregroundStyle(.white)
+                .frame(width: 30, height: 30)
+        }
+        .accessibilityLabel(fillVideo ? "画面适应" : "画面填充")
+    }
+
+    // MARK: - 锁定 / 解锁
+
+    @ViewBuilder private var lockLayer: some View {
+        if gesture.lock.isLocked {
+            // 锁定后：默认什么都不显示；点一下屏幕才显示解锁按钮（防误触）
+            VStack {
+                Spacer()
+                HStack {
+                    if gesture.lock.showsUnlockButton {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                gesture.lock.tapUnlockButton()
+                            }
+                            showControls = true
+                            scheduleHideControls()
+                            showToast("已解锁")
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "lock.open.fill")
+                                Text("解锁").font(.footnote.bold())
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14).padding(.vertical, 10)
+                            .background(Capsule().fill(Color.black.opacity(0.6)))
+                            .overlay(Capsule().stroke(Color.white.opacity(0.35), lineWidth: 1))
+                        }
+                        .transition(.opacity)
+                    }
+                    Spacer()
+                }
+                Spacer()
+            }
+            .padding(.leading, 14)
+        } else if showControls {
+            VStack {
+                Spacer()
+                HStack {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            model.setLongPress2x(false)
+                            gesture.hold.end()
+                            cancelDrag()
+                            gesture.lock.lock()
+                            showControls = false
+                        }
+                        showToast("已锁定 · 点屏幕显示解锁按钮")
+                    } label: {
+                        Image(systemName: "lock.fill")
+                            .font(.footnote.bold())
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .background(Circle().fill(Color.black.opacity(0.45)))
+                    }
+                    .accessibilityLabel("锁定屏幕")
+                    Spacer()
+                }
+                Spacer()
+            }
+            .padding(.leading, 14)
+        }
     }
 
     // MARK: - 手势
 
-    private var dragGesture: some Gesture {
-        DragGesture(minimumDistance: 12)
-            .updating($dragging) { _, active, _ in active = true }
+    /// 拖动：横滑快进/快退（只预览）、左半屏上下滑亮度、右半屏上下滑音量。
+    ///
+    /// **不会在拖动过程中 seek**：`applyDragUpdate` 只把预览值画出来，
+    /// 松手时 `commitDrag()` 才调一次 `model.seek(toMs:)`。
+    private func dragGesture(size: CGSize) -> some Gesture {
+        DragGesture(minimumDistance: 12, coordinateSpace: .local)
+            .updating($dragActive) { _, active, _ in active = true }
             .onChanged { value in
-                guard scenePhase == .active, !model.longPress2x else { return }
-                if dragMode == .none {
-                    let w = UIScreen.main.bounds.width
-                    dragMode = GestureMath.resolveMode(totalDx: value.translation.width,
-                                                      totalDy: value.translation.height,
-                                                      startX: value.startLocation.x,
-                                                      screenWidth: w)
-                    switch dragMode {
-                    case .seek:
-                        // 用**实时**位置做基准，否则基准是陈旧的
-                        basePositionMs = model.positionMs
-                        model.setSeekFeedback(0)
-                    case .brightness:
-                        startBrightness = currentBrightness()
-                    case .volume:
-                        startVolume = model.currentVolume()
-                    case .none:
-                        break
-                    }
+                guard scenePhase == .active, !gesture.lock.isLocked, !model.longPress2x else { return }
+                if !gesture.drag.isDragging {
+                    // 拖动真正开始的这一刻读取真实起点（亮度 / 音量 / 播放位置），只读这一次
+                    dragGeneration &+= 1
+                    dragStartBrightness = Double(UIScreen.main.brightness)
+                    dragStartVolume = model.currentVolume()
+                    dragStartPositionMs = model.positionMs
                 }
-                let w = UIScreen.main.bounds.width
-                let h = UIScreen.main.bounds.height
-                switch dragMode {
-                case .seek:
-                    let target = GestureMath.seekTargetMs(basePositionMs: basePositionMs,
-                                                         totalDx: value.translation.width,
-                                                         screenWidth: w)
-                    model.seek(toMs: target)
-                    model.setSeekFeedback(GestureMath.seekFeedbackSeconds(
-                        totalDx: value.translation.width, screenWidth: w))
-                case .brightness:
-                    let v = GestureMath.brightness(startValue: startBrightness < 0 ? 0.5 : startBrightness,
-                                                   totalDy: value.translation.height, screenHeight: h)
-                    startBrightness = v
-                    setBrightness(v)
-                    model.setIndicator(label: "亮度", value: v)
-                case .volume:
-                    let v = GestureMath.volume(startValue: startVolume < 0 ? 0.5 : startVolume,
-                                               totalDy: value.translation.height, screenHeight: h)
-                    startVolume = v
-                    model.setVolume(v)
-                    model.setIndicator(label: "音量", value: v)
-                case .none:
-                    break
-                }
+                let update = gesture.drag.update(
+                    startX: Double(value.startLocation.x),
+                    translationX: Double(value.translation.width),
+                    translationY: Double(value.translation.height),
+                    screenWidth: Double(size.width),
+                    screenHeight: Double(size.height),
+                    currentPositionMs: dragStartPositionMs,
+                    durationMs: model.durationMs,
+                    currentBrightness: dragStartBrightness,
+                    currentVolume: dragStartVolume
+                )
+                applyDragUpdate(update)
             }
-            .onEnded { _ in finishDrag() }
+            .onEnded { _ in
+                commitDrag()
+            }
     }
 
-    private func finishDrag() {
-        switch dragMode {
-        case .seek: model.setSeekFeedback(nil)
-        case .brightness, .volume: model.setIndicator(nil)
-        case .none: return
-        }
-        dragMode = .none
-    }
-
-    // 第一阶段仍在等 0.35 秒；移动超过 10pt 就让给普通拖动。
-    // 第二阶段才加速。手指抬起或系统取消时，GestureState 自动复位。
-    private var magnifyGesture: some Gesture {
+    /// 长按临时倍速。第一段是长按判定（0.35s，移动超过 10pt 就让给普通拖动），
+    /// 第二阶段才真正长按。手指抬起或系统取消时 `@GestureState` 自动复位 → 一定恢复原倍速。
+    private var longPressGesture: some Gesture {
         LongPressGesture(minimumDuration: PlaybackSpeedMachine.longPressMinimumDuration,
                          maximumDistance: 10)
             .sequenced(before: DragGesture(minimumDistance: 0))
-            .updating($holdingForSpeed) { value, held, _ in
+            .updating($holdActive) { value, held, _ in
                 if case .second(true, _) = value {
                     held = true
                 } else {
@@ -365,43 +555,133 @@ public struct PlayerView: View {
             }
     }
 
-    private func handleDoubleTap() {
+    private func applyDragUpdate(_ update: PlayerDragUpdate) {
+        switch update.mode {
+        case .seek:
+            // 只画预览（overlay 直接读 gesture.drag 的预览值），**这里绝不 seek**
+            break
+        case .brightness:
+            if let value = update.brightness {
+                UIScreen.main.brightness = CGFloat(value)
+                model.setIndicator(label: "亮度", value: value)
+            }
+        case .volume:
+            if let value = update.volume {
+                model.setVolume(value)
+                model.setIndicator(label: "音量", value: value)
+            }
+        case .none:
+            break
+        }
+    }
+
+    /// 松手：状态机保证 `seekTargetMs` 只会产出一次（重复收尾不会再 seek）
+    private func commitDrag() {
+        let commit = gesture.drag.end()
+        if let target = commit.seekTargetMs {
+            model.seek(toMs: target)
+        }
+        if let delta = commit.seekFeedbackSeconds {
+            model.setSeekFeedback(delta)
+            scheduleClearFeedback()
+        }
+        if let brightness = commit.brightness {
+            UIScreen.main.brightness = CGFloat(brightness)
+        }
+        if let volume = commit.volume {
+            model.setVolume(volume)
+        }
+        model.setIndicator(nil)
+        if showControls {
+            scheduleHideControls()
+        }
+    }
+
+    /// 手势被系统取消（来电 / 控制中心 / 后台…）：**不 seek**，亮度音量回滚到起始真值
+    private func cancelDrag() {
+        guard gesture.drag.isDragging else { return }
+        let commit = gesture.drag.cancel()
+        if let brightness = commit.brightness {
+            UIScreen.main.brightness = CGFloat(brightness)
+        }
+        if let volume = commit.volume {
+            model.setVolume(volume)
+        }
+        model.setIndicator(nil)
+    }
+
+    private func handleDragActiveChange(_ active: Bool) {
+        guard !active else { return }
+        // SwiftUI 没有"拖动被取消"的专门回调：`@GestureState` 在松手和取消时都会复位，
+        // 而 `.onEnded` 与复位的先后顺序没有文档保证。所以这里不立即下结论，稍等一小会儿：
+        //  - 正常松手：`.onEnded` → `commitDrag()` 已经让状态机的 mode 回到 .none，这里就是空操作
+        //  - 被系统取消：`.onEnded` 不会来，状态机还停在拖动中 → 走"不 seek"的取消路径
+        // `dragGeneration` 保证迟到的检查不会误伤紧接着开始的下一次拖动。
+        let generation = dragGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+            guard self.dragGeneration == generation else { return }
+            if self.gesture.drag.isDragging {
+                self.cancelDrag()
+            }
+        }
+    }
+
+    private func handleHoldActiveChange(_ held: Bool) {
+        // 松手 / 手势取消都会让 holdActive 变回 false → 这里一定把倍速恢复
+        model.setLongPress2x(held && scenePhase == .active
+                             && !gesture.lock.isLocked && !gesture.drag.isDragging)
+        if held { hideTask?.cancel() }
+    }
+
+    private func handleDoubleTap(screenWidth: Double) {
         pendingSingleTap?.cancel()
         pendingSingleTap = nil
-        let action = GestureMath.tapAction(x: lastTapX, screenWidth: UIScreen.main.bounds.width)
-        switch action {
+        guard !gesture.lock.isLocked else { return }
+        switch PlayerGestureMath.tapZone(x: lastTapX, screenWidth: screenWidth) {
         case .seekBack:
-            model.seekBy(-10)
-            model.setSeekFeedback(-10)
+            model.seekBy(-PlayerGestureMath.doubleTapSeekSeconds)
+            model.setSeekFeedback(-PlayerGestureMath.doubleTapSeekSeconds)
             scheduleClearFeedback()
         case .seekForward:
-            model.seekBy(10)
-            model.setSeekFeedback(10)
+            model.seekBy(PlayerGestureMath.doubleTapSeekSeconds)
+            model.setSeekFeedback(PlayerGestureMath.doubleTapSeekSeconds)
             scheduleClearFeedback()
         case .playPause:
             model.togglePlayPause()
         }
+        scheduleHideControls()
     }
 
     private func handleSingleTap() {
-        // 双击判定靠"两次 tap 的时间间隔 + 区域"；这里单击延迟 280ms 确认
+        if gesture.lock.isLocked {
+            // 锁定后：一次点击只把解锁按钮显示出来，不执行其它动作
+            gesture.lock.tapOnScreen()
+            showToast("已锁定 · 点左侧解锁按钮")
+            return
+        }
+        // 双击判定靠"两次 tap 的间隔"；单击延迟 280ms 确认（双击来了就取消）
         pendingSingleTap?.cancel()
         pendingSingleTap = Task {
             try? await Task.sleep(nanoseconds: 280_000_000)
-            if !Task.isCancelled {
-                withAnimation(.easeInOut(duration: 0.2)) { showControls.toggle() }
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.2)) { showControls.toggle() }
+            if showControls {
                 scheduleHideControls()
+            } else {
+                hideTask?.cancel()
             }
         }
     }
+
+    // MARK: - 定时任务
 
     private func scheduleHideControls() {
         hideTask?.cancel()
         hideTask = Task {
             try? await Task.sleep(nanoseconds: 4_000_000_000)
-            if !Task.isCancelled && model.isPlaying {
-                withAnimation(.easeInOut(duration: 0.2)) { showControls = false }
-            }
+            guard !Task.isCancelled else { return }
+            guard model.isPlaying, !gesture.drag.isDragging, !gesture.lock.isLocked else { return }
+            withAnimation(.easeInOut(duration: 0.2)) { showControls = false }
         }
     }
 
@@ -409,35 +689,193 @@ public struct PlayerView: View {
         feedbackTask?.cancel()
         feedbackTask = Task {
             try? await Task.sleep(nanoseconds: 800_000_000)
-            guard !Task.isCancelled, dragMode == .none else { return }
+            guard !Task.isCancelled, !gesture.drag.isDragging else { return }
             model.setSeekFeedback(nil)
         }
     }
 
-    // MARK: - 亮度 / 音量
-
-    private func currentBrightness() -> Double {
-        Double(UIScreen.main.brightness)
+    private func showToast(_ text: String) {
+        withAnimation(.easeInOut(duration: 0.15)) { toast = text }
+        toastTask?.cancel()
+        toastTask = Task {
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.15)) { toast = nil }
+        }
     }
 
-    private func setBrightness(_ v: Double) {
-        UIScreen.main.brightness = CGFloat(min(max(v, 0.01), 1))
+    // MARK: - 小窗（PiP）
+
+    private func togglePiP() {
+        if pip.isActive {
+            pip.stop()
+            showToast("已退出小窗")
+            scheduleHideControls()
+            return
+        }
+        guard !settings.incognito else {
+            showToast("无痕模式下不进入小窗")
+            return
+        }
+        guard !settings.protectScreen else {
+            showToast("已开启屏幕保护，不能进入小窗")
+            return
+        }
+        guard pip.isSupported else {
+            showToast("此设备不支持小窗播放")
+            return
+        }
+        guard model.isReady else {
+            showToast("视频还在加载，稍后再试")
+            return
+        }
+        if let reason = pip.start() {
+            showToast(reason)
+        } else {
+            showToast("已进入小窗")
+        }
+        scheduleHideControls()
     }
 
-    private func formatTime(_ ms: Int64) -> String {
-        if ms <= 0 { return "00:00" }
-        let total = Int(ms / 1000)
-        let h = total / 3600, m = (total % 3600) / 60, s = total % 60
-        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s)
+    // MARK: - 横竖屏
+
+    private func applyOrientationOnEnter(autoRotate: Bool) {
+        guard !autoRotate else {
+            // 自动旋转开启：不主动锁方向，完全交给系统
+            manualOrientation = nil
+            return
+        }
+        let mask = manualOrientation ?? .portrait
+        manualOrientation = mask
+        PlayerOrientation.enforce(mask)
     }
 
-    /// 最近一次点击的横坐标（双击分区用）
-    @State private var lastTapX: Double = 0
+    private func toggleOrientation() {
+        let current = PlayerOrientation.currentOrientation()
+        let wantsLandscape: Bool
+        switch current {
+        case .landscapeLeft, .landscapeRight:
+            wantsLandscape = false
+        default:
+            wantsLandscape = true
+        }
+        let mask: UIInterfaceOrientationMask
+        if wantsLandscape {
+            mask = UIDevice.current.orientation == .landscapeLeft ? .landscapeLeft : .landscapeRight
+        } else {
+            mask = .portrait
+        }
+        manualOrientation = mask
+        PlayerOrientation.request(mask)
+        showToast(wantsLandscape ? "已切换到横屏" : "已切换到竖屏")
+        scheduleHideControls()
+    }
+
+    private func handleDeviceRotation() {
+        guard !settings.autoRotate, manualOrientation != nil, scenePhase == .active else { return }
+        let autoRotate = settings.autoRotate
+        // 自动旋转关闭时尽量保持用户手动指定的方向：等系统先完成它自己的旋转，再拉回来
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled, !autoRotate else { return }
+            guard let mask = manualOrientation else { return }
+            // 只在页面仍在前台时纠正方向（进后台了就不动）
+            guard let scene = PlayerOrientation.activeScene,
+                  scene.activationState == .foregroundActive else { return }
+            PlayerOrientation.enforce(mask)
+        }
+    }
+
+    // MARK: - 生命周期
+
+    private func handleScenePhaseChange(_ phase: ScenePhase) {
+        guard phase != .active else { return }
+        model.setLongPress2x(false)
+        if gesture.drag.isDragging { cancelDrag() }
+        if pip.isActive {
+            // 用户主动进了小窗：视频还在小窗里播，保留声音，只落进度
+            model.persistNow()
+        } else {
+            // 进后台 / 被系统打断：停声 + 落进度
+            model.pauseForBackground()
+        }
+    }
+
+    private func cleanupOnDisappear() {
+        pendingSingleTap?.cancel()
+        hideTask?.cancel()
+        feedbackTask?.cancel()
+        toastTask?.cancel()
+        pendingSingleTap = nil
+        model.setLongPress2x(false)
+        cancelDrag()
+        // 退页一定停声：先停小窗，再拆播放器（拆卸顺序见 PlayerTeardownPlan）
+        pip.teardown()
+        model.persistNow()
+        model.teardown()
+        UIDevice.current.endGeneratingDeviceOrientationNotifications()
+        if !autoRotateEnabled {
+            // 退出播放页把方向还给 App 默认的竖屏
+            PlayerOrientation.request(.portrait)
+        }
+    }
 }
 
+// MARK: - 手动横竖屏
+
+/// 用 iOS 16+ 的 `UIWindowScene.requestGeometryUpdate(.iOS(interfaceOrientations:))` 请求方向。
+///
+/// 不改 AppDelegate、不做全局强制旋转 hack：只请求当前 window scene 的几何更新；
+/// 失败（系统暂时不允许 / scene 正在转场）就静默放弃，绝不崩。
+/// `Info.plist` 已声明 portrait + landscapeLeft/Right，所以两个方向都在"支持范围"内，
+/// 请求才会被系统接受。
+@MainActor
+enum PlayerOrientation {
+
+    static var activeScene: UIWindowScene? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+    }
+
+    static func currentOrientation() -> UIInterfaceOrientation? {
+        activeScene?.interfaceOrientation
+    }
+
+    /// 无条件请求一个方向（用户点了旋转按钮时用）
+    static func request(_ mask: UIInterfaceOrientationMask) {
+        guard let scene = activeScene else { return }
+        scene.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in
+            // 请求失败时什么都不做：下次点击再试
+        }
+    }
+
+    /// 只在当前界面方向不符合要求时才请求（避免重复触发几何更新）
+    static func enforce(_ mask: UIInterfaceOrientationMask) {
+        guard let current = currentOrientation() else { return }
+        let satisfied: Bool
+        switch current {
+        case .portrait, .portraitUpsideDown:
+            satisfied = mask.contains(.portrait)
+        case .landscapeLeft, .landscapeRight:
+            satisfied = mask.contains(.landscape)
+        default:
+            satisfied = true
+        }
+        if !satisfied { request(mask) }
+    }
+}
+
+// MARK: - AVPlayerLayer
+
 /// `AVPlayerLayer` 的 SwiftUI 包装（自绘，不用 AVPlayerViewController）
+@MainActor
 struct PlayerLayerView: UIViewRepresentable {
+
     let player: AVPlayer?
+    let pip: PlayerPiPController
+    /// true = 填充（resizeAspectFill），false = 适应（resizeAspect）
+    let fill: Bool
 
     func makeUIView(context: Context) -> PlayerContainerView {
         let v = PlayerContainerView()
@@ -446,21 +884,173 @@ struct PlayerLayerView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: PlayerContainerView, context: Context) {
-        uiView.player = player
+        uiView.setPlayer(player, videoGravity: fill ? .resizeAspectFill : .resizeAspect)
+        // 小窗要拿这个 AVPlayerLayer 建 AVPictureInPictureController
+        pip.attach(layer: uiView.playerLayer)
     }
 }
 
 /// 承载 AVPlayerLayer 的 UIView
 final class PlayerContainerView: UIView {
+
     override class var layerClass: AnyClass { AVPlayerLayer.self }
 
     var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
 
     var player: AVPlayer? {
         get { playerLayer.player }
-        set {
-            playerLayer.player = newValue
-            playerLayer.videoGravity = .resizeAspect
+        set { setPlayer(newValue, videoGravity: playerLayer.videoGravity) }
+    }
+
+    func setPlayer(_ player: AVPlayer?, videoGravity: AVLayerVideoGravity) {
+        if playerLayer.player !== player {
+            playerLayer.player = player
         }
+        // 赋值同一个值是幂等的，不做等值比较，避免不同 SDK 上 AVLayerVideoGravity 的可比较性差异
+        playerLayer.videoGravity = videoGravity
+    }
+}
+
+// MARK: - 手动小窗（画中画）
+
+/// 手动进入 / 退出小窗的控制器。
+///
+/// 用系统公开 API `AVPictureInPictureController(playerLayer:)` + 我们自己的 `AVPlayerLayer`
+/// （不是 `AVPlayerViewController`）手动进入 / 退出。iOS 的硬性前提：
+///  - `AVAudioSession` 是 `.playback`（`PlayerViewModel.play()` 已设）；
+///  - `Info.plist` 的 `UIBackgroundModes` 含 `audio`（工程已有）；
+///  - `AVPictureInPictureController.isPictureInPictureSupported()` 为 true；
+///  - `playerLayer.player` 有可播内容、`controller.isPictureInPicturePossible == true`。
+///
+/// 任何一条不满足都**不伪造**：`start()` 会返回一句给用户看的原因，UI 直接提示。
+/// 模拟器 / 不支持 PiP 的设备上按钮会变灰，点了只提示。
+@MainActor
+final class PlayerPiPController: NSObject, ObservableObject, AVPictureInPictureControllerDelegate {
+
+    /// 小窗是否正在显示
+    @Published private(set) var isActive = false
+    /// 设备是否支持小窗
+    @Published private(set) var isSupported = AVPictureInPictureController.isPictureInPictureSupported()
+    /// 当前是否"可以立刻进入小窗"（由 `isPictureInPicturePossible` KVO 维护）
+    @Published private(set) var isPossible = false
+    /// 一次性的提示文案（启动失败等），UI 消费后调用 `clearMessage()`
+    @Published private(set) var message: String?
+
+    private var controller: AVPictureInPictureController?
+    private weak var playerLayer: AVPlayerLayer?
+    private var possibleObservation: NSKeyValueObservation?
+
+    override init() {
+        super.init()
+    }
+
+    /// `PlayerLayerView.updateUIView` 每次都会调这里（便宜、幂等）。
+    func attach(layer: AVPlayerLayer) {
+        let supported = AVPictureInPictureController.isPictureInPictureSupported()
+        if isSupported != supported { isSupported = supported }
+        guard supported else { return }
+        // 小窗进行中不要重建 controller（会把系统的小窗打断）
+        if isActive {
+            if playerLayer !== layer { playerLayer = layer }
+            return
+        }
+        if playerLayer === layer && controller != nil { return }
+        if playerLayer !== layer {
+            playerLayer = layer
+            rebuildController()
+        } else if controller == nil {
+            // 上一次尝试时 player 还没就绪：现在再试一次
+            rebuildController()
+        }
+    }
+
+    private func rebuildController() {
+        possibleObservation = nil
+        controller?.delegate = nil
+        controller = nil
+        if isPossible { isPossible = false }
+        guard let layer = playerLayer, layer.player != nil else { return }
+        // NOTE: 在不同 SDK 上 `AVPictureInPictureController(playerLayer:)` 的可空性写法不完全一致，
+        // 这里显式落到 Optional 再解包，两种签名都能编译；返回 nil 表示 layer 还没准备好。
+        let created: AVPictureInPictureController? = AVPictureInPictureController(playerLayer: layer)
+        guard let newController = created else { return }
+        newController.delegate = self
+        newController.canStartPictureInPictureAutomaticallyFromInline = false
+        controller = newController
+        possibleObservation = newController.observe(\.isPictureInPicturePossible, options: [.initial, .new]) {
+            [weak self] observed, _ in
+            let possible = observed.isPictureInPicturePossible
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.isPossible != possible { self.isPossible = possible }
+            }
+        }
+    }
+
+    /// 请求进入小窗。返回 nil 表示请求已发出；否则返回给用户看的原因。
+    func start() -> String? {
+        guard AVPictureInPictureController.isPictureInPictureSupported() else {
+            return "此设备不支持小窗播放"
+        }
+        if isActive { return nil }
+        guard let controller = controller else {
+            return "小窗尚未就绪，请稍后再试"
+        }
+        guard controller.isPictureInPicturePossible else {
+            return "当前无法进入小窗（视频还没就绪）"
+        }
+        controller.startPictureInPicture()
+        return nil
+    }
+
+    /// 请求退出小窗（没有小窗时什么也不做）
+    func stop() {
+        guard let controller = controller, controller.isPictureInPictureActive else { return }
+        controller.stopPictureInPicture()
+    }
+
+    /// 退出播放页：先停小窗，再断开 controller，避免它继续持有即将释放的 playerLayer
+    func teardown() {
+        stop()
+        possibleObservation = nil
+        controller?.delegate = nil
+        controller = nil
+        playerLayer = nil
+        if isPossible { isPossible = false }
+        if isActive { isActive = false }
+    }
+
+    func clearMessage() {
+        if message != nil { message = nil }
+    }
+
+    // MARK: - AVPictureInPictureControllerDelegate
+
+    func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        if !isActive { isActive = true }
+    }
+
+    func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        if !isActive { isActive = true }
+    }
+
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
+                                   failedToStartPictureInPictureWithError error: Error) {
+        if isActive { isActive = false }
+        message = "小窗启动失败：\(error.localizedDescription)"
+    }
+
+    func pictureInPictureControllerWillStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        // 等 didStop 再把状态置回 false
+    }
+
+    func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        if isActive { isActive = false }
+    }
+
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
+                                    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+        // 播放页本身就是要恢复的界面（没有别的窗口），直接告诉系统恢复完成
+        completionHandler(true)
     }
 }

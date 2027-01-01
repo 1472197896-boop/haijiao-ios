@@ -42,6 +42,13 @@ public final class PlayProgressStore: ObservableObject {
 
     public static let shared = PlayProgressStore()
 
+    /// 每次本地修改（保存 / 单条删除 / 清空）+1。
+    ///
+    /// 原来这个类没有任何 `@Published`，`clear()` 之后观察它的视图（首页「继续观看」）
+    /// 不会自动刷新；加一个版本号让视图可以 `@ObservedObject PlayProgressStore.shared`
+    /// 并在 `revision` 变化时重新读 `recent(limit:)`。
+    @Published public private(set) var revision: Int = 0
+
     private let defaults: UserDefaults
     private let key = "haijiao.play_progress.v1"
     private var cache: [String: PlayProgress] = [:]
@@ -80,12 +87,27 @@ public final class PlayProgressStore: ObservableObject {
         cache[url] = PlayProgress(url: url, positionMs: positionMs, durationMs: durationMs,
                                   updatedAt: Int64(Date().timeIntervalSince1970 * 1000))
         persist()
+        touch()
+    }
+
+    /// 删除**单个 URL** 的播放进度。
+    ///
+    /// 观看历史里长按删除一条视频记录时调用（`LibraryStore.deleteVideoRecord`），
+    /// 只影响这一条，不会动其它视频。
+    public func clear(url: String) {
+        guard !url.isEmpty else { return }
+        guard cache.removeValue(forKey: url) != nil else { return }
+        persist()
+        touch()
     }
 
     public func clearAll() {
         cache.removeAll()
         defaults.removeObject(forKey: key)
+        touch()
     }
+
+    private func touch() { revision &+= 1 }
 
     /// 最近播放（按时间倒序）
     public func recent(limit: Int = 50) -> [PlayProgress] {
@@ -93,9 +115,14 @@ public final class PlayProgressStore: ObservableObject {
     }
 }
 
-/// App 设置（服务器地址 / 上次选中的作者 / 倍速）。
+/// App 设置（服务器地址 / 上次选中的作者 / 倍速 / 隐私 / 阅读）。
 ///
-/// 直译自安卓版 `SettingsStore`（DataStore）。
+/// 直译自安卓版 `SettingsStore`（DataStore）。1.1.0 起新增：
+///  - 隐私：无痕模式 `incognito`、屏幕保护 `protectScreen`
+///  - 播放：长按临时倍速 `holdSpeed`、自动旋转 `autoRotate`
+///  - 阅读：字号 `readerSize`、行距 `readerSpacing`、纸张 `readerPaper`
+///
+/// 全部走 UserDefaults，`didSet` 写、`init` 读；越界值会被自动夹回合法范围。
 @MainActor
 public final class AppSettings: ObservableObject {
 
@@ -115,10 +142,74 @@ public final class AppSettings: ObservableObject {
         didSet { defaults.set(playSpeed, forKey: Keys.speed) }
     }
 
+    // MARK: - 隐私
+
+    /// 无痕模式：不记阅读历史 / 阅读次数 / 阅读位置 / 观看次数 / 每次观看进度，
+    /// 也不记录和恢复播放进度。收藏不受影响。
+    @Published public var incognito: Bool {
+        didSet { defaults.set(incognito, forKey: Keys.incognito) }
+    }
+
+    /// 屏幕保护：App 不在前台时用不透明遮罩盖住内容（最近任务保护）。
+    @Published public var protectScreen: Bool {
+        didSet { defaults.set(protectScreen, forKey: Keys.protectScreen) }
+    }
+
+    // MARK: - 播放
+
+    /// 长按屏幕时的临时倍速（1...4，默认 2.0）
+    @Published public var holdSpeed: Double {
+        didSet {
+            let clamped = AppSettings.clampDouble(holdSpeed, min: 1, max: 4, fallback: 2.0)
+            if clamped != holdSpeed { holdSpeed = clamped }
+            defaults.set(holdSpeed, forKey: Keys.holdSpeed)
+        }
+    }
+
+    /// 自动旋转：true 时播放器不主动锁方向
+    @Published public var autoRotate: Bool {
+        didSet { defaults.set(autoRotate, forKey: Keys.autoRotate) }
+    }
+
+    // MARK: - 阅读
+
+    /// 正文字号（13...26，默认 17）
+    @Published public var readerSize: Double {
+        didSet {
+            let clamped = AppSettings.clampDouble(readerSize, min: 13, max: 26, fallback: 17)
+            if clamped != readerSize { readerSize = clamped }
+            defaults.set(readerSize, forKey: Keys.readerSize)
+        }
+    }
+
+    /// 正文行距倍数（1.2...2.2，默认 1.6）
+    @Published public var readerSpacing: Double {
+        didSet {
+            let clamped = AppSettings.clampDouble(readerSpacing, min: 1.2, max: 2.2, fallback: 1.6)
+            if clamped != readerSpacing { readerSpacing = clamped }
+            defaults.set(readerSpacing, forKey: Keys.readerSpacing)
+        }
+    }
+
+    /// 阅读纸张：0 跟随系统 / 1 暖纸 / 2 夜间（默认 0）
+    @Published public var readerPaper: Int {
+        didSet {
+            if !(0...2).contains(readerPaper) { readerPaper = 0 }
+            defaults.set(readerPaper, forKey: Keys.readerPaper)
+        }
+    }
+
     private enum Keys {
         static let server = "haijiao.server_url"
         static let author = "haijiao.last_author"
         static let speed = "haijiao.play_speed"
+        static let incognito = "haijiao.incognito"
+        static let protectScreen = "haijiao.protect_screen"
+        static let holdSpeed = "haijiao.hold_speed"
+        static let autoRotate = "haijiao.auto_rotate"
+        static let readerSize = "haijiao.reader_size"
+        static let readerSpacing = "haijiao.reader_spacing"
+        static let readerPaper = "haijiao.reader_paper"
     }
 
     public init(defaults: UserDefaults = .standard) {
@@ -127,6 +218,26 @@ public final class AppSettings: ObservableObject {
         self.lastAuthor = defaults.string(forKey: Keys.author) ?? ""
         let sp = defaults.object(forKey: Keys.speed) as? Double
         self.playSpeed = sp ?? 1.0
+
+        self.incognito = defaults.object(forKey: Keys.incognito) as? Bool ?? false
+        self.protectScreen = defaults.object(forKey: Keys.protectScreen) as? Bool ?? false
+
+        let held = defaults.object(forKey: Keys.holdSpeed) as? Double
+        self.holdSpeed = AppSettings.clampDouble(held ?? 2.0, min: 1, max: 4, fallback: 2.0)
+        self.autoRotate = defaults.object(forKey: Keys.autoRotate) as? Bool ?? false
+
+        let size = defaults.object(forKey: Keys.readerSize) as? Double
+        self.readerSize = AppSettings.clampDouble(size ?? 17, min: 13, max: 26, fallback: 17)
+        let spacing = defaults.object(forKey: Keys.readerSpacing) as? Double
+        self.readerSpacing = AppSettings.clampDouble(spacing ?? 1.6, min: 1.2, max: 2.2, fallback: 1.6)
+        let paper = defaults.object(forKey: Keys.readerPaper) as? Int
+        self.readerPaper = (0...2).contains(paper ?? 0) ? (paper ?? 0) : 0
+    }
+
+    /// 夹到合法范围；NaN / 无穷等异常值用默认值兜底
+    private static func clampDouble(_ value: Double, min lower: Double, max upper: Double, fallback: Double) -> Double {
+        guard value.isFinite else { return fallback }
+        return Swift.min(Swift.max(value, lower), upper)
     }
 
     /// 保存服务器地址（自动补协议和尾部斜杠）

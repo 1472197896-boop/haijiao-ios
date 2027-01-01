@@ -14,7 +14,7 @@ on:
 jobs:
   build:
     name: Build unsigned ipa
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
 
     steps:
@@ -23,16 +23,9 @@ jobs:
 
       # 选 Xcode：动态探测，runner 镜像升级也不会失效
       - name: Select Xcode
-        run: |
-          set -euo pipefail
-          XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1 || true)
-          if [ -n "${XCODE}" ] && [ -d "${XCODE}" ]; then
-            echo "Using $XCODE"
-            echo "DEVELOPER_DIR=$XCODE" >> "$GITHUB_ENV"
-          else
-            echo "No explicit Xcode found; using runner default"
-          fi
-          xcodebuild -version
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
 
       - name: Install XcodeGen
         run: brew install xcodegen

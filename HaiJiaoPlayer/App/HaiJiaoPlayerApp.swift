@@ -379,6 +379,7 @@ public struct SettingsView: View {
         switch target {
         case .imageCache:
             URLCache.shared.removeAllCachedResponses()
+            RemoteImageCache.shared.removeAll()
             toast = "已清除图片缓存"
         case .reading:
             LibraryStore.shared.clearReading()

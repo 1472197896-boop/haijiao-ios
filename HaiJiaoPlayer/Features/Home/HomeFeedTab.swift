@@ -43,6 +43,7 @@ struct HomeFeedTab: View {
         }
         .background(HomePalette.screen(scheme).ignoresSafeArea())
         .navigationTitle("海角")
+        .navigationBarTitleDisplayMode(.inline)
         // 注意：这里不再声明 `.toolbar`（设置齿轮在 HomeView 根层）。
         // Tab 子页的 navigation toolbar 在真机上可能不显示，还会盖掉根层齿轮。
         // 刷新靠下拉 `.refreshable` 与错误横幅里的「重试」。
@@ -205,7 +206,7 @@ struct HomeFeedTab: View {
             if model.loading && !model.hasData {
                 Text("正在读取作者列表…").font(.footnote).foregroundStyle(.secondary)
             } else {
-                Text("服务器还没有返回作者列表，可以点右上角刷新，或到设置里检查服务器地址。")
+                Text("服务器还没有返回作者列表，可以下拉刷新，或到设置里检查服务器地址。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .homeCard(scheme, radius: 14)

@@ -481,3 +481,187 @@ final class PlayerGestureStateTests: XCTestCase {
         XCTAssertEqual(clamped, 1.0, accuracy: 0.0001)
     }
 }
+
+/// 单指触摸流（`PlayerTapState`）的单测。
+///
+/// 1.1.1 修的真机问题：播放中点屏幕唤不出 / 藏不掉控制栏（多识别器互相抢事件），
+/// 以及锁定后点屏幕不出解锁按钮。视图里现在只有一个 `DragGesture(minimumDistance: 0)`，
+/// 单击 / 双击 / 长按 / 拖动全部由这个状态机判定。
+final class PlayerTapStateTests: XCTestCase {
+
+    private func down(_ s: inout PlayerTapState, x: Double = 200, y: Double = 400, t: Double = 1.0) {
+        s.touchDown(x: x, y: y, time: t)
+    }
+
+    func testConstantsMatchGestureMath() {
+        XCTAssertEqual(PlayerTapState.moveTolerance, PlayerGestureMath.touchSlop, accuracy: 0.0001)
+        XCTAssertEqual(PlayerTapState.moveTolerance, 12, accuracy: 0.0001)
+        XCTAssertEqual(PlayerTapState.longPressDuration, PlaybackSpeedMachine.longPressMinimumDuration, accuracy: 0.0001)
+        // 单击延迟必须**大于**双击间隔，否则第二下点击还没到单击就已经执行（控制栏会闪）
+        XCTAssertEqual(PlayerTapState.singleTapDelay, 0.32, accuracy: 0.0001)
+        XCTAssertEqual(PlayerTapState.doubleTapInterval, 0.28, accuracy: 0.0001)
+        XCTAssertGreaterThan(PlayerTapState.singleTapDelay, PlayerTapState.doubleTapInterval)
+    }
+
+    /// 按下 → 抬起（没移动）= 单击，令牌只能被取走一次
+    func testTapWithoutMovingYieldsSingleTapToken() {
+        var s = PlayerTapState()
+        XCTAssertFalse(s.isTouching)
+        down(&s)
+        XCTAssertTrue(s.isTouching)
+        XCTAssertEqual(s.phase, .pressing)
+
+        let result = s.touchUp(x: 200, y: 400, time: 1.08)
+        XCTAssertEqual(result, .singleTap(token: 1))
+        XCTAssertFalse(s.isTouching, "抬起后必须回到 idle，下一次触摸才会重新 touchDown")
+        XCTAssertTrue(s.hasPendingSingleTap)
+
+        // 延迟到点后取走令牌：只有第一次成功
+        XCTAssertTrue(s.takePendingSingleTap(token: 1))
+        XCTAssertFalse(s.takePendingSingleTap(token: 1))
+        XCTAssertFalse(s.hasPendingSingleTap)
+    }
+
+    /// 抖动小于阈值仍然是单击
+    func testSmallJitterIsStillATap() {
+        var s = PlayerTapState()
+        down(&s)
+        XCTAssertFalse(s.touchMoved(x: 206, y: 404), "6pt 抖动不算拖动")
+        XCTAssertEqual(s.phase, .pressing)
+        XCTAssertEqual(s.touchUp(x: 206, y: 404, time: 1.1), .singleTap(token: 1))
+    }
+
+    /// 移动超过 12pt → 变成拖动，抬起是 `.drag`，不会产生单击
+    func testMoveBeyondToleranceBecomesDrag() {
+        var s = PlayerTapState()
+        down(&s)
+        XCTAssertTrue(s.touchMoved(x: 220, y: 400), "移动 20pt 超过阈值 → 拖动")
+        XCTAssertEqual(s.phase, .moved)
+        XCTAssertFalse(s.touchMoved(x: 260, y: 400), "已经在拖动中，不再重复报告")
+        XCTAssertEqual(s.touchUp(x: 260, y: 400, time: 1.2), .drag)
+        XCTAssertFalse(s.hasPendingSingleTap)
+        XCTAssertFalse(s.isTouching)
+    }
+
+    /// 0.28s 内同位置再点一次 = 双击，并取消待执行的单击
+    func testDoubleTapWithinIntervalCancelsPendingSingleTap() {
+        var s = PlayerTapState()
+        down(&s, x: 200, y: 400, t: 1.0)
+        XCTAssertEqual(s.touchUp(x: 200, y: 400, time: 1.05), .singleTap(token: 1))
+        XCTAssertTrue(s.hasPendingSingleTap)
+
+        down(&s, x: 208, y: 404, t: 1.15)
+        XCTAssertEqual(s.touchUp(x: 208, y: 404, time: 1.2), .doubleTap(x: 208))
+        XCTAssertFalse(s.hasPendingSingleTap, "双击要取消待执行的单击")
+        XCTAssertFalse(s.takePendingSingleTap(token: 1), "令牌已被双击清掉")
+    }
+
+    /// 两次点击间隔太久 → 两次单击（第二次用新令牌）
+    func testSlowSecondTapIsTwoSingleTaps() {
+        var s = PlayerTapState()
+        down(&s, t: 1.0)
+        XCTAssertEqual(s.touchUp(x: 200, y: 400, time: 1.02), .singleTap(token: 1))
+        down(&s, t: 1.6)
+        XCTAssertEqual(s.touchUp(x: 200, y: 400, time: 1.62), .singleTap(token: 2))
+        XCTAssertFalse(s.takePendingSingleTap(token: 1), "第一次的单击已经被第二次覆盖")
+        XCTAssertTrue(s.takePendingSingleTap(token: 2))
+    }
+
+    /// 位置差太多不算双击（比如左右两个分区各点一下）
+    func testSecondTapAtDifferentPositionIsSingleTap() {
+        var s = PlayerTapState()
+        down(&s, x: 60, y: 400, t: 1.0)
+        XCTAssertEqual(s.touchUp(x: 60, y: 400, time: 1.05), .singleTap(token: 1))
+        down(&s, x: 340, y: 400, t: 1.15)
+        XCTAssertEqual(s.touchUp(x: 340, y: 400, time: 1.2), .singleTap(token: 2))
+        XCTAssertFalse(s.takePendingSingleTap(token: 1))
+        XCTAssertTrue(s.takePendingSingleTap(token: 2))
+    }
+
+    /// 长按只能成立一次；抬起报告 `.longPress`（调用方复位临时倍速）
+    func testLongPressFiresOnceAndReleaseReportsLongPress() {
+        var s = PlayerTapState()
+        down(&s, t: 1.0)
+        XCTAssertTrue(s.longPressDidFire())
+        XCTAssertTrue(s.longPressFired)
+        XCTAssertFalse(s.longPressDidFire(), "重复到点不能重复触发")
+        XCTAssertEqual(s.touchUp(x: 200, y: 400, time: 1.5), .longPress)
+        XCTAssertFalse(s.longPressFired)
+        XCTAssertFalse(s.hasPendingSingleTap, "长按松手不能变成单击")
+    }
+
+    /// 长按成立后再移动：仍然是长按（不能一边加速一边拖动 seek）
+    func testMoveAfterLongPressStillReportsLongPress() {
+        var s = PlayerTapState()
+        down(&s, t: 1.0)
+        XCTAssertTrue(s.longPressDidFire())
+        XCTAssertTrue(s.touchMoved(x: 300, y: 400))
+        XCTAssertEqual(s.touchUp(x: 300, y: 400, time: 1.6), .longPress)
+    }
+
+    /// 手指还在按时长按不能触发（移动过就不算长按）
+    func testLongPressDoesNotFireAfterMove() {
+        var s = PlayerTapState()
+        down(&s, t: 1.0)
+        XCTAssertTrue(s.touchMoved(x: 240, y: 400))
+        XCTAssertFalse(s.longPressDidFire())
+        XCTAssertEqual(s.touchUp(x: 240, y: 400, time: 1.5), .drag)
+    }
+
+    /// 被系统取消：不产生点击，也不残留长按状态
+    func testCancelTouchProducesNoTap() {
+        var s = PlayerTapState()
+        down(&s, t: 1.0)
+        XCTAssertTrue(s.longPressDidFire())
+        s.cancelTouch()
+        XCTAssertFalse(s.isTouching)
+        XCTAssertFalse(s.longPressFired)
+        XCTAssertEqual(s.touchUp(x: 200, y: 400, time: 1.4), .none)
+        XCTAssertFalse(s.hasPendingSingleTap)
+    }
+
+    func testCancelPendingSingleTapAndWrongToken() {
+        var s = PlayerTapState()
+        down(&s, t: 1.0)
+        XCTAssertEqual(s.touchUp(x: 200, y: 400, time: 1.02), .singleTap(token: 1))
+        XCTAssertFalse(s.takePendingSingleTap(token: 0))
+        XCTAssertFalse(s.takePendingSingleTap(token: 99))
+        XCTAssertTrue(s.hasPendingSingleTap)
+        s.cancelPendingSingleTap()
+        XCTAssertFalse(s.hasPendingSingleTap)
+        XCTAssertFalse(s.takePendingSingleTap(token: 1))
+    }
+
+    /// 连点三下：第二下是双击，第三下重新变成单击
+    func testTripleTapGivesDoubleThenSingle() {
+        var s = PlayerTapState()
+        down(&s, x: 200, y: 400, t: 1.0)
+        XCTAssertEqual(s.touchUp(x: 200, y: 400, time: 1.04), .singleTap(token: 1))
+        down(&s, x: 200, y: 400, t: 1.12)
+        XCTAssertEqual(s.touchUp(x: 200, y: 400, time: 1.16), .doubleTap(x: 200))
+        down(&s, x: 200, y: 400, t: 1.24)
+        let third = s.touchUp(x: 200, y: 400, time: 1.28)
+        guard case .singleTap(let token) = third else {
+            return XCTFail("第三下应该是单击，实际：\(third)")
+        }
+        XCTAssertTrue(s.takePendingSingleTap(token: token))
+    }
+
+    /// 触摸抬起后必须回到 idle，否则下一次按下不会被识别成新的 touchDown（就是"点屏幕没反应"）
+    func testRepeatedTapsAlwaysRestartTouch() {
+        var s = PlayerTapState()
+        for i in 0..<5 {
+            let t = Double(i) * 2.0
+            XCTAssertFalse(s.isTouching)
+            down(&s, t: t)
+            XCTAssertTrue(s.isTouching)
+            let result = s.touchUp(x: 200, y: 400, time: t + 0.05)
+            if case .singleTap = result {
+                // ok
+            } else {
+                XCTFail("第 \(i) 次点击应该是单击，实际：\(result)")
+            }
+            XCTAssertFalse(s.isTouching)
+        }
+    }
+}

@@ -40,27 +40,35 @@ public struct PlayerView: View {
 
     // ---- 手势状态机（纯逻辑在 Core/PlayerGestureState.swift）----
     @State private var gesture = PlayerGestureState()
-    @GestureState private var dragActive = false
-    @GestureState private var holdActive = false
+    /// 整条单指触摸流（按下 / 移动 / 抬起 + 单击 / 双击 / 长按判定）
+    @State private var tap = PlayerTapState()
+    @GestureState private var touchActive = false
     /// 拖动真正开始那一刻读到的真实起点（只读一次，之后按累计位移算）
     @State private var dragStartBrightness: Double = 0.5
     @State private var dragStartVolume: Double = 0.5
     @State private var dragStartPositionMs: Int64 = 0
     /// 拖动代号：每次新拖动 +1，用来防止"迟到的取消检查"误伤下一次拖动
     @State private var dragGeneration: Int = 0
+    /// 触摸代号：每次新按下 +1（同理，防止迟到检查误伤下一次触摸）
+    @State private var touchGeneration: Int = 0
+    /// 触摸被取消（系统打断 / 进后台 / 上锁）时手指其实还按着：忽略到这次抬手为止，避免抬手被当成新的单击
+    @State private var ignoreTouchUntilRelease = false
 
     // ---- UI 状态 ----
     @State private var showControls = true
     /// 拖动进度条时的本地预览值（松手才 seek 一次，避免每帧 seek）
     @State private var sliderValue: Double?
-    @State private var lastTapX: Double = 0
+    /// 当前是否横屏（全屏按钮的图标与行为都看它）
+    @State private var isLandscape = false
+    /// 画面是否填充；1.1.1 起全屏按钮不再动它（始终 false → resizeAspect 自动适配）
     @State private var fillVideo = false
     @State private var toast: String?
     /// 自动旋转关闭时，用户手动指定的方向（尽量保持）
     @State private var manualOrientation: UIInterfaceOrientationMask?
     /// 进页面时记下的自动旋转开关（`onDisappear` 里不再去碰 EnvironmentObject）
     @State private var autoRotateEnabled = false
-    @State private var pendingSingleTap: Task<Void, Never>?
+    @State private var longPressTask: Task<Void, Never>?
+    @State private var singleTapTask: Task<Void, Never>?
     @State private var hideTask: Task<Void, Never>?
     @State private var feedbackTask: Task<Void, Never>?
     @State private var toastTask: Task<Void, Never>?
@@ -96,13 +104,17 @@ public struct PlayerView: View {
             if showControls && !gesture.lock.isLocked {
                 controlLayer
             }
-
-            // ---- 锁定按钮 / 解锁按钮 ----
-            lockLayer
         }
+        // 锁定/解锁按钮用 overlay 只画一个按钮（不套全屏容器），
+        // 这样它永远不会挡住底层 gestureLayer 的点击。
+        .overlay(alignment: .bottomLeading) { unlockOverlay }
+        .overlay(alignment: .leading) { lockOverlay }
         .statusBarHidden(true)
         .navigationBarBackButtonHidden(true)
         .background(Color.black)
+        .onAppear {
+            refreshOrientationState()
+        }
         .task {
             model.attach(settings: settings)
             autoRotateEnabled = settings.autoRotate
@@ -110,11 +122,8 @@ public struct PlayerView: View {
             applyOrientationOnEnter(autoRotate: autoRotateEnabled)
             await model.play()
         }
-        .onChange(of: holdActive) { _, held in
-            handleHoldActiveChange(held)
-        }
-        .onChange(of: dragActive) { _, active in
-            handleDragActiveChange(active)
+        .onChange(of: touchActive) { _, active in
+            handleTouchActiveChange(active)
         }
         .onChange(of: scenePhase) { _, phase in
             handleScenePhaseChange(phase)
@@ -165,9 +174,9 @@ public struct PlayerView: View {
                 .allowsHitTesting(false)
         }
 
-        // 缓冲
+        // 缓冲（不拦手势）
         if model.isBuffering {
-            ProgressView().tint(.white)
+            ProgressView().tint(.white).allowsHitTesting(false)
         }
 
         // 错误
@@ -178,6 +187,7 @@ public struct PlayerView: View {
             }
             .padding(24)
             .background(RoundedRectangle(cornerRadius: 12).fill(Color.black.opacity(0.8)))
+            .allowsHitTesting(false)
         }
     }
 
@@ -229,17 +239,16 @@ public struct PlayerView: View {
 
     // MARK: - 手势层
 
+    /// 整屏手势层：**只有一个** `DragGesture(minimumDistance: 0)`。
+    ///
+    /// 1.1.0 同时挂了 drag + longPress + 两个 onTapGesture，多个识别器互相抢事件，
+    /// 真机上"点屏幕唤不出 / 藏不掉控制栏"。现在整条触摸流都进 `PlayerTapState`：
+    /// 按下 → 移动超过 12pt 变拖动（取消长按）→ 松手时按"未移动 = 点击"判定单击/双击。
     private var gestureLayer: some View {
         GeometryReader { geo in
             Color.clear
                 .contentShape(Rectangle())
-                .gesture(dragGesture(size: geo.size))
-                .simultaneousGesture(longPressGesture)
-                .onTapGesture(count: 2, coordinateSpace: .local) { location in
-                    lastTapX = Double(location.x)
-                    handleDoubleTap(screenWidth: Double(geo.size.width))
-                }
-                .onTapGesture { handleSingleTap() }
+                .gesture(touchGesture(size: geo.size))
         }
         .ignoresSafeArea()
     }
@@ -289,7 +298,8 @@ public struct PlayerView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
-        .background(Color.black.opacity(0.45))
+        // 背景只画不拦触摸：点在标题空白处也能切换控制栏（按钮本身照常可点）
+        .background(Color.black.opacity(0.45).allowsHitTesting(false))
     }
 
     /// 收藏视频（LibraryStore 实时读写；无痕模式收藏也照常可用）
@@ -327,16 +337,21 @@ public struct PlayerView: View {
         pip.isSupported && !settings.incognito && !settings.protectScreen
     }
 
+    /// 顶栏的全屏按钮（和底部对角双箭头是同一套逻辑）
     private var rotateButton: some View {
         Button {
-            toggleOrientation()
+            toggleFullscreen()
         } label: {
-            Image(systemName: "rotate.right")
+            Image(systemName: fullscreenSymbol)
                 .font(.title3)
                 .foregroundStyle(.white)
                 .frame(width: 34, height: 34)
         }
-        .accessibilityLabel("横竖屏切换")
+        .accessibilityLabel(isLandscape ? "退出全屏" : "全屏")
+    }
+
+    private var fullscreenSymbol: String {
+        isLandscape ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
     }
 
     private var bottomBar: some View {
@@ -368,12 +383,13 @@ public struct PlayerView: View {
                     .foregroundStyle(.white)
                     .frame(minWidth: 44, alignment: .trailing)
                 speedMenu
-                aspectButton
+                fullscreenButton
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(Color.black.opacity(0.45))
+        // 背景只画不拦触摸：点在底栏空白处也能切换控制栏（滑块 / 按钮照常可点）
+        .background(Color.black.opacity(0.45).allowsHitTesting(false))
     }
 
     /// 进度条：拖动时只更新 `sliderValue`（预览），松手（onEditingChanged(false)）才 seek 一次
@@ -426,133 +442,255 @@ public struct PlayerView: View {
         .accessibilityLabel("倍速")
     }
 
-    /// 画面适应 / 填充切换（附加功能）
-    private var aspectButton: some View {
+    /// 底部对角双箭头 = **真正的全屏切换**（竖屏 → 横屏；横屏 → 竖屏）。
+    /// 1.1.0 这里只切 resizeAspectFill 裁剪，用户反馈"点了不旋转"，所以改成全屏按钮。
+    private var fullscreenButton: some View {
         Button {
-            fillVideo.toggle()
-            showToast(fillVideo ? "画面：填充" : "画面：适应")
-            scheduleHideControls()
+            toggleFullscreen()
         } label: {
-            Image(systemName: fillVideo ? "arrow.down.right.and.arrow.up.left"
-                                        : "arrow.up.left.and.arrow.down.right")
+            Image(systemName: fullscreenSymbol)
                 .font(.subheadline.bold())
                 .foregroundStyle(.white)
-                .frame(width: 30, height: 30)
+                .frame(width: 34, height: 34)
+                .contentShape(Rectangle())
         }
-        .accessibilityLabel(fillVideo ? "画面适应" : "画面填充")
+        .buttonStyle(.plain)
+        .accessibilityLabel(isLandscape ? "退出全屏" : "全屏")
     }
 
     // MARK: - 锁定 / 解锁
 
-    @ViewBuilder private var lockLayer: some View {
-        if gesture.lock.isLocked {
-            // 锁定后：默认什么都不显示；点一下屏幕才显示解锁按钮（防误触）
-            VStack {
-                Spacer()
-                HStack {
-                    if gesture.lock.showsUnlockButton {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.15)) {
-                                gesture.lock.tapUnlockButton()
-                            }
-                            showControls = true
-                            scheduleHideControls()
-                            showToast("已解锁")
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "lock.open.fill")
-                                Text("解锁").font(.footnote.bold())
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 14).padding(.vertical, 10)
-                            .background(Capsule().fill(Color.black.opacity(0.6)))
-                            .overlay(Capsule().stroke(Color.white.opacity(0.35), lineWidth: 1))
-                        }
-                        .transition(.opacity)
-                    }
-                    Spacer()
+    /// 锁定后的"解锁"悬浮按钮：**只画按钮本身，不套全屏容器**，
+    /// 这样它永远不会挡住底层 gestureLayer 的点击（1.1.0 的 lockLayer 全屏 VStack 会把点击吃掉）。
+    /// 只有 `showsUnlockButton == true`（锁定后点过屏幕）才出现；点它才解锁。
+    @ViewBuilder private var unlockOverlay: some View {
+        if gesture.lock.isLocked, gesture.lock.showsUnlockButton {
+            Button {
+                unlockScreen()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "lock.open.fill").font(.headline)
+                    Text("解锁").font(.headline.bold())
                 }
-                Spacer()
+                .foregroundStyle(.white)
+                .padding(.horizontal, 22)
+                .padding(.vertical, 14)
+                .background(Capsule().fill(Color.black.opacity(0.62)))
+                .overlay(Capsule().stroke(Color.white.opacity(0.55), lineWidth: 1.5))
+                .frame(minWidth: 132, minHeight: 52)
+                .contentShape(Capsule())
             }
-            .padding(.leading, 14)
-        } else if showControls {
-            VStack {
-                Spacer()
-                HStack {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.15)) {
-                            model.setLongPress2x(false)
-                            gesture.hold.end()
-                            cancelDrag()
-                            gesture.lock.lock()
-                            showControls = false
-                        }
-                        showToast("已锁定 · 点屏幕显示解锁按钮")
-                    } label: {
-                        Image(systemName: "lock.fill")
-                            .font(.footnote.bold())
-                            .foregroundStyle(.white)
-                            .frame(width: 34, height: 34)
-                            .background(Circle().fill(Color.black.opacity(0.45)))
-                    }
-                    .accessibilityLabel("锁定屏幕")
-                    Spacer()
-                }
-                Spacer()
-            }
-            .padding(.leading, 14)
+            .buttonStyle(.plain)
+            .accessibilityLabel("解锁屏幕")
+            .padding(.leading, 24)
+            .padding(.bottom, 56)
+            .transition(.opacity)
         }
     }
 
-    // MARK: - 手势
-
-    /// 拖动：横滑快进/快退（只预览）、左半屏上下滑亮度、右半屏上下滑音量。
-    ///
-    /// **不会在拖动过程中 seek**：`applyDragUpdate` 只把预览值画出来，
-    /// 松手时 `commitDrag()` 才调一次 `model.seek(toMs:)`。
-    private func dragGesture(size: CGSize) -> some Gesture {
-        DragGesture(minimumDistance: 12, coordinateSpace: .local)
-            .updating($dragActive) { _, active, _ in active = true }
-            .onChanged { value in
-                guard scenePhase == .active, !gesture.lock.isLocked, !model.longPress2x else { return }
-                if !gesture.drag.isDragging {
-                    // 拖动真正开始的这一刻读取真实起点（亮度 / 音量 / 播放位置），只读这一次
-                    dragGeneration &+= 1
-                    dragStartBrightness = Double(UIScreen.main.brightness)
-                    dragStartVolume = model.currentVolume()
-                    dragStartPositionMs = model.positionMs
-                }
-                let update = gesture.drag.update(
-                    startX: Double(value.startLocation.x),
-                    translationX: Double(value.translation.width),
-                    translationY: Double(value.translation.height),
-                    screenWidth: Double(size.width),
-                    screenHeight: Double(size.height),
-                    currentPositionMs: dragStartPositionMs,
-                    durationMs: model.durationMs,
-                    currentBrightness: dragStartBrightness,
-                    currentVolume: dragStartVolume
-                )
-                applyDragUpdate(update)
+    /// 未锁定时（控制栏可见）左边缘中间的锁定按钮
+    @ViewBuilder private var lockOverlay: some View {
+        if !gesture.lock.isLocked, showControls {
+            Button {
+                lockScreen()
+            } label: {
+                Image(systemName: "lock.fill")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .background(Circle().fill(Color.black.opacity(0.45)))
+                    .contentShape(Circle())
             }
-            .onEnded { _ in
-                commitDrag()
+            .buttonStyle(.plain)
+            .accessibilityLabel("锁定屏幕")
+            .padding(.leading, 10)
+        }
+    }
+
+    /// 上锁：藏控制栏、复位长按、取消拖动与待执行的点击
+    private func lockScreen() {
+        longPressTask?.cancel()
+        longPressTask = nil
+        singleTapTask?.cancel()
+        singleTapTask = nil
+        tap.cancelPendingSingleTap()
+        model.setLongPress2x(false)
+        gesture.hold.end()
+        cancelDrag()
+        withAnimation(.easeInOut(duration: 0.15)) {
+            gesture.lock.lock()
+            showControls = false
+        }
+        showToast("已锁定 · 点屏幕显示解锁按钮")
+    }
+
+    /// 锁定状态下单击屏幕：只显示解锁按钮（不自动解锁）
+    private func revealUnlockButton() {
+        gesture.lock.tapOnScreen()
+        showToast("已锁定 · 点下方解锁按钮")
+    }
+
+    /// 点"解锁"按钮：解锁并恢复控制栏
+    private func unlockScreen() {
+        withAnimation(.easeInOut(duration: 0.15)) {
+            gesture.lock.tapUnlockButton()
+            showControls = true
+        }
+        scheduleHideControls()
+        showToast("已解锁")
+    }
+
+    // MARK: - 手势（单一触摸流）
+
+    /// 唯一的触摸手势：`minimumDistance: 0` → 按下就回调 onChanged，抬起回调 onEnded。
+    ///
+    /// - 按下：记起点/时间，启动 0.35s 长按看门狗
+    /// - 移动 > 12pt：取消长按，进入拖动预览（横滑 seek / 左半屏亮度 / 右半屏音量）
+    /// - 长按到点且没移动：临时倍速（`setLongPress2x(true)`），松手 / 取消 / 拖动 / 上锁 / 退页都复位
+    /// - 松手且没移动：点击（0.28s 内同位置再点一次 = 双击 ±10s / 播放暂停；否则 0.32s 后单击切换控制栏）
+    private func touchGesture(size: CGSize) -> some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .local)
+            .updating($touchActive) { _, active, _ in active = true }
+            .onChanged { value in
+                handleTouchChanged(value, size: size)
+            }
+            .onEnded { value in
+                handleTouchEnded(value, size: size)
             }
     }
 
-    /// 长按临时倍速。第一段是长按判定（0.35s，移动超过 10pt 就让给普通拖动），
-    /// 第二阶段才真正长按。手指抬起或系统取消时 `@GestureState` 自动复位 → 一定恢复原倍速。
-    private var longPressGesture: some Gesture {
-        LongPressGesture(minimumDuration: PlaybackSpeedMachine.longPressMinimumDuration,
-                         maximumDistance: 10)
-            .sequenced(before: DragGesture(minimumDistance: 0))
-            .updating($holdActive) { value, held, _ in
-                if case .second(true, _) = value {
-                    held = true
-                } else {
-                    held = false
-                }
+    private func handleTouchChanged(_ value: DragGesture.Value, size: CGSize) {
+        // 上一次触摸被取消了但手指还没松：这一段触摸不再产生任何状态（抬手也不当单击）
+        if ignoreTouchUntilRelease { return }
+        let x = Double(value.location.x)
+        let y = Double(value.location.y)
+        let now = Date().timeIntervalSinceReferenceDate
+
+        if !tap.isTouching {
+            // 手指按下（minimumDistance: 0 → 触摸一开始就会回调）
+            tap.touchDown(x: x, y: y, time: now)
+            touchGeneration &+= 1
+            if !gesture.lock.isLocked, scenePhase == .active {
+                scheduleLongPressWatchdog()
             }
+        }
+
+        // 长按已经成立：这次触摸只用来加速，移动不再进入拖动
+        if tap.longPressFired { return }
+
+        if !gesture.lock.isLocked, tap.touchMoved(x: x, y: y) {
+            // 触摸变成拖动：取消长按
+            longPressTask?.cancel()
+            longPressTask = nil
+        }
+
+        guard tap.phase == .moved, scenePhase == .active, !gesture.lock.isLocked else { return }
+
+        // 拖动真正开始这一刻读真实起点（亮度 / 音量 / 播放位置），只读这一次
+        var baseBrightness = dragStartBrightness
+        var baseVolume = dragStartVolume
+        var basePosition = dragStartPositionMs
+        if !gesture.drag.isDragging {
+            dragGeneration &+= 1
+            baseBrightness = Double(UIScreen.main.brightness)
+            baseVolume = model.currentVolume()
+            basePosition = model.positionMs
+            dragStartBrightness = baseBrightness
+            dragStartVolume = baseVolume
+            dragStartPositionMs = basePosition
+        }
+        let update = gesture.drag.update(
+            startX: tap.startX,
+            translationX: Double(value.translation.width),
+            translationY: Double(value.translation.height),
+            screenWidth: Double(size.width),
+            screenHeight: Double(size.height),
+            currentPositionMs: basePosition,
+            durationMs: model.durationMs,
+            currentBrightness: baseBrightness,
+            currentVolume: baseVolume
+        )
+        applyDragUpdate(update)
+    }
+
+    private func handleTouchEnded(_ value: DragGesture.Value, size: CGSize) {
+        if ignoreTouchUntilRelease {
+            // 被取消的那次触摸终于松手了：只收尾，不产生点击
+            ignoreTouchUntilRelease = false
+            tap.cancelTouch()
+            tap.cancelPendingSingleTap()
+            return
+        }
+        let x = Double(value.location.x)
+        let y = Double(value.location.y)
+        let now = Date().timeIntervalSinceReferenceDate
+        let result = tap.touchUp(x: x, y: y, time: now)
+
+        switch result {
+        case .none:
+            break
+        case .longPress:
+            // 松手：一定恢复用户自己选的倍速
+            model.setLongPress2x(false)
+            if showControls { scheduleHideControls() }
+        case .drag:
+            // 松手才真正 seek 一次（状态机保证只提交一次）；取消路径不会走到这里
+            commitDrag()
+        case .singleTap(let token):
+            if gesture.lock.isLocked {
+                // 锁定后不做双击等待：立刻把解锁按钮显示出来
+                tap.cancelPendingSingleTap()
+                revealUnlockButton()
+            } else {
+                scheduleSingleTap(token: token)
+            }
+        case .doubleTap(let tapX):
+            if gesture.lock.isLocked {
+                revealUnlockButton()
+            } else {
+                handleDoubleTap(x: tapX, screenWidth: Double(size.width))
+            }
+        }
+    }
+
+    /// 0.35s 长按看门狗：到点时还按着、没移动、没锁定、正在播放才进入临时倍速
+    private func scheduleLongPressWatchdog() {
+        longPressTask?.cancel()
+        // 进后台时 `handleScenePhaseChange` 会取消这个 Task，所以这里用按下时的相位快照就够了
+        let activeWhenPressed = (scenePhase == .active)
+        longPressTask = Task {
+            try? await Task.sleep(nanoseconds: UInt64(PlayerTapState.longPressDuration * 1_000_000_000))
+            guard !Task.isCancelled, activeWhenPressed else { return }
+            guard tap.phase == .pressing, !tap.longPressFired else { return }
+            guard !gesture.lock.isLocked else { return }
+            guard model.isPlaying else { return }
+            guard tap.longPressDidFire() else { return }
+            // 长按加速期间控制栏不要自动消失（否则松手瞬间画面/进度突然被藏掉）
+            hideTask?.cancel()
+            model.setLongPress2x(true)
+        }
+    }
+
+    /// 单击：延迟 0.32s（> 双击间隔 0.28s）后凭令牌执行（期间来了双击会把令牌清掉）
+    private func scheduleSingleTap(token: Int) {
+        singleTapTask?.cancel()
+        singleTapTask = Task {
+            try? await Task.sleep(nanoseconds: UInt64(PlayerTapState.singleTapDelay * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            guard tap.takePendingSingleTap(token: token) else { return }
+            performSingleTap()
+        }
+    }
+
+    /// 单击（未锁定）：切换控制栏显示 / 隐藏。任何位置的单击都能切换。
+    private func performSingleTap() {
+        guard !gesture.lock.isLocked else { return }
+        withAnimation(.easeInOut(duration: 0.2)) { showControls.toggle() }
+        if showControls {
+            scheduleHideControls()
+        } else {
+            hideTask?.cancel()
+        }
     }
 
     private func applyDragUpdate(_ update: PlayerDragUpdate) {
@@ -610,34 +748,48 @@ public struct PlayerView: View {
         model.setIndicator(nil)
     }
 
-    private func handleDragActiveChange(_ active: Bool) {
-        guard !active else { return }
-        // SwiftUI 没有"拖动被取消"的专门回调：`@GestureState` 在松手和取消时都会复位，
+    /// 取消当前触摸（系统打断 / 进后台 / 退页 / 上锁）：不产生点击，长按复位，拖动不 seek
+    private func cancelTouch() {
+        longPressTask?.cancel()
+        longPressTask = nil
+        singleTapTask?.cancel()
+        singleTapTask = nil
+        tap.cancelPendingSingleTap()
+        // 手指还按着就被取消（进后台 / 上锁 / 系统打断）：忽略到这次抬手为止，
+        // 否则抬手会被当成一次新的单击（例如刚锁屏就被"解锁"又打开控制栏）
+        if tap.isTouching { ignoreTouchUntilRelease = true }
+        tap.cancelTouch()
+        model.setLongPress2x(false)
+        cancelDrag()
+    }
+
+    private func handleTouchActiveChange(_ active: Bool) {
+        if active {
+            // 新的触摸已经真正开始 → 上一次手势一定已经结束（系统取消时 `.onEnded` 可能不会回调）。
+            // 清掉"忽略到抬手"标记，免得把这一次新的点击吞掉。
+            if ignoreTouchUntilRelease { ignoreTouchUntilRelease = false }
+            return
+        }
+        // SwiftUI 没有"触摸被取消"的专门回调：`@GestureState` 在松手和取消时都会复位，
         // 而 `.onEnded` 与复位的先后顺序没有文档保证。所以这里不立即下结论，稍等一小会儿：
-        //  - 正常松手：`.onEnded` → `commitDrag()` 已经让状态机的 mode 回到 .none，这里就是空操作
-        //  - 被系统取消：`.onEnded` 不会来，状态机还停在拖动中 → 走"不 seek"的取消路径
-        // `dragGeneration` 保证迟到的检查不会误伤紧接着开始的下一次拖动。
-        let generation = dragGeneration
+        //  - 正常松手：`onEnded` 已经把 tap.phase 清成 .idle，这里就是空操作
+        //  - 被系统取消：`.onEnded` 不会来，tap 还停在触摸中 → 走取消路径（不 seek、复位长按）
+        // `touchGeneration` 保证迟到的检查不会误伤紧接着开始的下一次触摸。
+        let generation = touchGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-            guard self.dragGeneration == generation else { return }
-            if self.gesture.drag.isDragging {
-                self.cancelDrag()
+            guard self.touchGeneration == generation else { return }
+            if self.tap.isTouching {
+                self.cancelTouch()
             }
         }
     }
 
-    private func handleHoldActiveChange(_ held: Bool) {
-        // 松手 / 手势取消都会让 holdActive 变回 false → 这里一定把倍速恢复
-        model.setLongPress2x(held && scenePhase == .active
-                             && !gesture.lock.isLocked && !gesture.drag.isDragging)
-        if held { hideTask?.cancel() }
-    }
-
-    private func handleDoubleTap(screenWidth: Double) {
-        pendingSingleTap?.cancel()
-        pendingSingleTap = nil
+    private func handleDoubleTap(x: Double, screenWidth: Double) {
         guard !gesture.lock.isLocked else { return }
-        switch PlayerGestureMath.tapZone(x: lastTapX, screenWidth: screenWidth) {
+        // 双击：待执行的单击已经被状态机取消
+        singleTapTask?.cancel()
+        singleTapTask = nil
+        switch PlayerGestureMath.tapZone(x: x, screenWidth: screenWidth) {
         case .seekBack:
             model.seekBy(-PlayerGestureMath.doubleTapSeekSeconds)
             model.setSeekFeedback(-PlayerGestureMath.doubleTapSeekSeconds)
@@ -650,27 +802,6 @@ public struct PlayerView: View {
             model.togglePlayPause()
         }
         scheduleHideControls()
-    }
-
-    private func handleSingleTap() {
-        if gesture.lock.isLocked {
-            // 锁定后：一次点击只把解锁按钮显示出来，不执行其它动作
-            gesture.lock.tapOnScreen()
-            showToast("已锁定 · 点左侧解锁按钮")
-            return
-        }
-        // 双击判定靠"两次 tap 的间隔"；单击延迟 280ms 确认（双击来了就取消）
-        pendingSingleTap?.cancel()
-        pendingSingleTap = Task {
-            try? await Task.sleep(nanoseconds: 280_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeInOut(duration: 0.2)) { showControls.toggle() }
-            if showControls {
-                scheduleHideControls()
-            } else {
-                hideTask?.cancel()
-            }
-        }
     }
 
     // MARK: - 定时任务
@@ -750,39 +881,79 @@ public struct PlayerView: View {
         PlayerOrientation.enforce(mask)
     }
 
-    private func toggleOrientation() {
-        let current = PlayerOrientation.currentOrientation()
-        let wantsLandscape: Bool
-        switch current {
-        case .landscapeLeft, .landscapeRight:
-            wantsLandscape = false
-        default:
-            wantsLandscape = true
+    /// 全屏切换：竖屏点 → 请求横屏（优先 landscapeRight，设备已横握就按设备方向）；
+    /// 横屏点 → 请求竖屏。同时切回 `resizeAspect` 自动适配屏幕（不裁剪），并显示控制栏。
+    private func toggleFullscreen() {
+        let actual = PlayerOrientation.currentOrientation()
+        let currentlyLandscape: Bool
+        if let actual = actual {
+            currentlyLandscape = PlayerOrientation.isLandscape(actual)
+        } else {
+            currentlyLandscape = isLandscape
         }
+        let wantsLandscape = !currentlyLandscape
         let mask: UIInterfaceOrientationMask
         if wantsLandscape {
-            mask = UIDevice.current.orientation == .landscapeLeft ? .landscapeLeft : .landscapeRight
+            // 注意：UIKit 里 `UIDeviceOrientation` 和 `UIInterfaceOrientation` 的横向是**相反**的 ——
+            // 设备向左转（.landscapeLeft）对应界面 .landscapeRight，反之亦然。
+            // 其它情况（竖着拿 / faceUp / faceDown / unknown）一律默认 .landscapeRight。
+            switch UIDevice.current.orientation {
+            case .landscapeLeft:
+                mask = .landscapeRight
+            case .landscapeRight:
+                mask = .landscapeLeft
+            default:
+                mask = .landscapeRight
+            }
         } else {
             mask = .portrait
         }
+        // 手动方向要同步更新：否则 autoRotate 关闭时 rotation handler 会按旧的竖屏把人拉回去
         manualOrientation = mask
+        // 全屏用 resizeAspect 自动适配屏幕（不再 resizeAspectFill 裁剪）
+        fillVideo = false
         PlayerOrientation.request(mask)
-        showToast(wantsLandscape ? "已切换到横屏" : "已切换到竖屏")
+        withAnimation(.easeInOut(duration: 0.2)) { showControls = true }
+        isLandscape = wantsLandscape
         scheduleHideControls()
+        showToast(wantsLandscape ? "全屏横屏播放" : "退出全屏")
+        // 请求可能被系统拒绝（例如系统旋转锁定）：稍后按真实界面方向把图标校正回来
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            refreshOrientationState()
+        }
+    }
+
+    /// 按真实界面方向刷新 `isLandscape`
+    private func refreshOrientationState() {
+        guard let current = PlayerOrientation.currentOrientation() else { return }
+        let landscape = PlayerOrientation.isLandscape(current)
+        if isLandscape != landscape { isLandscape = landscape }
     }
 
     private func handleDeviceRotation() {
-        guard !settings.autoRotate, manualOrientation != nil, scenePhase == .active else { return }
         let autoRotate = settings.autoRotate
-        // 自动旋转关闭时尽量保持用户手动指定的方向：等系统先完成它自己的旋转，再拉回来
+        let phaseActive = (scenePhase == .active)
+        // 等系统先完成它自己的旋转，再更新状态 / 纠正方向
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 250_000_000)
-            guard !Task.isCancelled, !autoRotate else { return }
-            guard let mask = manualOrientation else { return }
-            // 只在页面仍在前台时纠正方向（进后台了就不动）
+            guard !Task.isCancelled else { return }
+            refreshOrientationState()
+            // 自动旋转开启：不主动锁方向，只更新图标
+            guard !autoRotate, phaseActive else { return }
+            // sleep 之后**重新读** manualOrientation：这 0.25s 里用户可能刚点了全屏（改成横屏），
+            // 不能拿旧快照（竖屏）把刚切好的横屏又拉回去。
+            guard let mask = self.manualOrientation else { return }
             guard let scene = PlayerOrientation.activeScene,
                   scene.activationState == .foregroundActive else { return }
             PlayerOrientation.enforce(mask)
+            // 手动方向（例如全屏横屏）要盖过系统刚做的旋转，图标也跟着手动方向走
+            if mask.contains(.portrait) {
+                if isLandscape { isLandscape = false }
+            } else if mask.contains(.landscape) {
+                if !isLandscape { isLandscape = true }
+            }
         }
     }
 
@@ -790,7 +961,10 @@ public struct PlayerView: View {
 
     private func handleScenePhaseChange(_ phase: ScenePhase) {
         guard phase != .active else { return }
+        longPressTask?.cancel()
+        longPressTask = nil
         model.setLongPress2x(false)
+        if tap.isTouching { cancelTouch() }
         if gesture.drag.isDragging { cancelDrag() }
         if pip.isActive {
             // 用户主动进了小窗：视频还在小窗里播，保留声音，只落进度
@@ -802,11 +976,16 @@ public struct PlayerView: View {
     }
 
     private func cleanupOnDisappear() {
-        pendingSingleTap?.cancel()
+        longPressTask?.cancel()
+        singleTapTask?.cancel()
         hideTask?.cancel()
         feedbackTask?.cancel()
         toastTask?.cancel()
-        pendingSingleTap = nil
+        longPressTask = nil
+        singleTapTask = nil
+        tap.cancelPendingSingleTap()
+        tap.cancelTouch()
+        ignoreTouchUntilRelease = false
         model.setLongPress2x(false)
         cancelDrag()
         // 退页一定停声：先停小窗，再拆播放器（拆卸顺序见 PlayerTeardownPlan）
@@ -839,6 +1018,10 @@ enum PlayerOrientation {
 
     static func currentOrientation() -> UIInterfaceOrientation? {
         activeScene?.interfaceOrientation
+    }
+
+    static func isLandscape(_ orientation: UIInterfaceOrientation) -> Bool {
+        orientation == .landscapeLeft || orientation == .landscapeRight
     }
 
     /// 无条件请求一个方向（用户点了旋转按钮时用）

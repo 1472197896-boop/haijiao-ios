@@ -38,8 +38,9 @@ public enum PlayerGestureMath {
 
     /// 整屏宽 = 90 秒（对齐安卓版 `SEEK_SECONDS_PER_SCREEN`）
     public static let seekSecondsPerScreen: Double = 90
-    /// 超过这个距离才算拖动（避免误判成点击）
-    public static let touchSlop: Double = 18
+    /// 超过这个距离才算拖动（避免误判成点击）。和 `PlayerTapState.moveTolerance` 保持一致：
+    /// 统一触摸流里"移动超过 12pt 就不再算点击"，同一刻开始拖动预览。
+    public static let touchSlop: Double = 12
     /// 双击左右快进/快退的秒数
     public static let doubleTapSeekSeconds: Int = 10
     /// 亮度下限（全黑会让用户以为坏了）
@@ -470,5 +471,162 @@ public struct PlayerGestureState: Equatable, Sendable {
     /// 长按加速被强制复位（暂停 / 结束 / 进后台 / 退页）时统一走这里
     public mutating func resetHoldSpeed() {
         hold.end()
+    }
+}
+
+
+// MARK: - 单指触摸流（点击 / 双击 / 长按 / 拖动的统一判定）
+
+/// 单指触摸的纯逻辑状态机。
+///
+/// 真机反馈（1.1.0）：播放中点屏幕唤不出 / 藏不掉控制栏。
+/// 根因是视图里同时挂了 `.gesture(DragGesture)` + `.simultaneousGesture(LongPressGesture)`
+/// + `.onTapGesture(count: 2)` + `.onTapGesture`，多个识别器互相抢事件，单击非常不可靠。
+///
+/// 1.1.1 改成**只有一个** `DragGesture(minimumDistance: 0)`，把整条触摸流交给本状态机：
+///  - 按下：记起点 / 时间，并启动 0.35s 长按看门狗
+///  - 移动超过 `moveTolerance`（12pt）：不再是点击、取消长按，进入拖动预览
+///  - 长按到点且没移动：`longPressDidFire()` → 临时倍速；松手 / 取消一律复位
+///  - 松手且没移动：按点击处理 —— 0.28s 内同位置再来一次算双击（取消待执行的单击），
+///    否则返回一个单击令牌，调用方延迟 `singleTapDelay`（0.32s，大于双击间隔 0.28s）后凭令牌执行单击
+public struct PlayerTapState: Equatable, Sendable {
+
+    /// 判定"移动过"的阈值（pt）。超过它就不算点击，也不再触发长按。
+    public static let moveTolerance: Double = PlayerGestureMath.touchSlop
+    /// 两次点击间隔小于它就当双击（秒）
+    public static let doubleTapInterval: Double = 0.28
+    /// 单击延迟执行的等待时间（秒）：期间来了双击就把待执行的单击取消。
+    /// **必须大于 `doubleTapInterval`（0.28）**，否则第二下点击还没到，单击就已经执行了（会闪一下控制栏）。
+    public static let singleTapDelay: Double = 0.32
+    /// 双击要求"同一位置"的容差（pt）
+    public static let doubleTapPositionTolerance: Double = 60
+    /// 长按判定时长（秒），和 `PlaybackSpeedMachine.longPressMinimumDuration` 一致
+    public static let longPressDuration: Double = 0.35
+
+    public enum Phase: Equatable, Sendable {
+        /// 没有手指按着
+        case idle
+        /// 按着且还没移动（可能是点击 / 长按）
+        case pressing
+        /// 移动超过阈值（拖动，或者什么都不做）
+        case moved
+    }
+
+    public private(set) var phase: Phase = .idle
+    public private(set) var startX: Double = 0
+    public private(set) var startY: Double = 0
+    public private(set) var startTime: Double = 0
+    /// 本次触摸是否已经触发过长按（触发后移动不再进入拖动）
+    public private(set) var longPressFired: Bool = false
+    /// 上一次点击（松手）的时间与位置
+    public private(set) var lastTapTime: Double = -.infinity
+    public private(set) var lastTapX: Double = 0
+    public private(set) var lastTapY: Double = 0
+    /// 待执行的单击令牌；0 表示没有待执行单击
+    public private(set) var pendingSingleTapToken: Int = 0
+
+    public init() {}
+
+    /// 手指是否还按着
+    public var isTouching: Bool { phase != .idle }
+    /// 是否有一个等着执行的单击
+    public var hasPendingSingleTap: Bool { pendingSingleTapToken != 0 }
+
+    /// 手指按下（`onChanged` 的第一次回调）
+    public mutating func touchDown(x: Double, y: Double, time: Double) {
+        phase = .pressing
+        startX = x
+        startY = y
+        startTime = time
+        longPressFired = false
+    }
+
+    /// 手指移动。返回 true 表示**这次移动让触摸变成了拖动**（调用方据此取消长按、开始拖动预览）。
+    @discardableResult
+    public mutating func touchMoved(x: Double, y: Double) -> Bool {
+        guard phase == .pressing else { return false }
+        let dx = x - startX
+        let dy = y - startY
+        let limit = PlayerTapState.moveTolerance
+        guard dx * dx + dy * dy > limit * limit else { return false }
+        phase = .moved
+        return true
+    }
+
+    /// 长按到点：只有"还按着、没移动、这次触摸还没触发过"时才成立。
+    @discardableResult
+    public mutating func longPressDidFire() -> Bool {
+        guard phase == .pressing, !longPressFired else { return false }
+        longPressFired = true
+        return true
+    }
+
+    /// 松手的结果
+    public enum ReleaseResult: Equatable, Sendable {
+        /// 没有进行中的触摸（已经处理过 / 被取消）
+        case none
+        /// 长按结束（调用方复位临时倍速）
+        case longPress
+        /// 拖动结束（调用方提交一次 seek / 收尾亮度音量）
+        case drag
+        /// 单击：`singleTapDelay` 后凭 token 调用 `takePendingSingleTap(token:)` 执行
+        case singleTap(token: Int)
+        /// 双击：调用方按 x 的位置分区执行 ±10s / 播放暂停
+        case doubleTap(x: Double)
+    }
+
+    /// 手指抬起
+    public mutating func touchUp(x: Double, y: Double, time: Double) -> ReleaseResult {
+        let wasPhase = phase
+        let fired = longPressFired
+        phase = .idle
+        longPressFired = false
+
+        switch wasPhase {
+        case .idle:
+            return .none
+        case .moved:
+            return fired ? .longPress : .drag
+        case .pressing:
+            if fired { return .longPress }
+        }
+
+        // 没移动也没长按 → 点击
+        let dt = time - lastTapTime
+        let dx = x - lastTapX
+        let dy = y - lastTapY
+        let tol = PlayerTapState.doubleTapPositionTolerance
+        let sameSpot = dx * dx + dy * dy <= tol * tol
+        if dt >= 0, dt <= PlayerTapState.doubleTapInterval, sameSpot {
+            // 双击：取消待执行的单击；清掉"上次点击"避免三击又被当成一次双击
+            lastTapTime = -.infinity
+            pendingSingleTapToken = 0
+            return .doubleTap(x: x)
+        }
+        lastTapTime = time
+        lastTapX = x
+        lastTapY = y
+        pendingSingleTapToken &+= 1
+        if pendingSingleTapToken == 0 { pendingSingleTapToken = 1 }
+        return .singleTap(token: pendingSingleTapToken)
+    }
+
+    /// 取消（系统打断 / 退页 / 上锁）：不产生点击，长按状态复位
+    public mutating func cancelTouch() {
+        phase = .idle
+        longPressFired = false
+    }
+
+    /// 到点取走待执行的单击：令牌对得上才返回 true（双击会把它清掉）
+    @discardableResult
+    public mutating func takePendingSingleTap(token: Int) -> Bool {
+        guard token != 0, pendingSingleTapToken == token else { return false }
+        pendingSingleTapToken = 0
+        return true
+    }
+
+    /// 丢弃待执行的单击（退页 / 上锁时）
+    public mutating func cancelPendingSingleTap() {
+        pendingSingleTapToken = 0
     }
 }

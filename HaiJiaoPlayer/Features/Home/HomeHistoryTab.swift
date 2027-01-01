@@ -104,7 +104,7 @@ struct HomeHistoryTab: View {
         }
     }
 
-    /// 内嵌多选栏：「已选 N 项」+ 全选/取消全选 + 取消 + 删除（红，空选禁用）
+    /// 内嵌多选栏：「已选 N 项」+ 全选/取消全选 + 完成（退出多选）+ 删除（红，空选禁用）
     private var selectionBar: some View {
         let ids = currentSegmentIDs
         let allSelected = !ids.isEmpty && ids.allSatisfy { selected.contains($0) }
@@ -127,6 +127,7 @@ struct HomeHistoryTab: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(HomePalette.accent(scheme))
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 6)
                     .background(Capsule().fill(HomePalette.accentSoft(scheme)))
@@ -138,10 +139,11 @@ struct HomeHistoryTab: View {
             Button {
                 exitSelection()
             } label: {
-                Text("取消")
+                Text("完成")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 6)
                     .background(Capsule().fill(HomePalette.accentSoft(scheme)))
@@ -156,6 +158,7 @@ struct HomeHistoryTab: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .background(Capsule().fill(selected.isEmpty ? Color.gray.opacity(0.45) : Color.red))
@@ -214,7 +217,9 @@ struct HomeHistoryTab: View {
         var seen = Set<String>()
         var rows: [WatchRow] = []
         for item in recent {
-            let key = Post(url: item.url).videoHistoryKey
+            // 极端情况下归一化结果为空（纯空白地址），退回原始地址，别让条目无法长按多选
+            var key = Post(url: item.url).videoHistoryKey
+            if key.isEmpty { key = item.url.trimmingCharacters(in: .whitespacesAndNewlines) }
             if key.isEmpty || seen.contains(key) { continue }
             seen.insert(key)
             let percent = sessionPercent(positionMs: item.positionMs, durationMs: item.durationMs)
@@ -278,13 +283,17 @@ struct HomeHistoryTab: View {
             let post = HomeCatalog.restore(saved, in: model.posts)
             let key = post.historyKey
             let views = counts[key] ?? displayViewCount(nil)
-            return ReadRow(id: key.isEmpty ? post.postUrl : key, post: post, views: views)
+            // id 兜底链：帖子页 key → 视频直链 key → 原始地址，保证极端数据也能长按多选
+            var rowID = key
+            if rowID.isEmpty { rowID = post.videoHistoryKey }
+            if rowID.isEmpty { rowID = post.postUrl }
+            return ReadRow(id: rowID, post: post, views: views)
         }
     }
 
     // MARK: - 交互
 
-    /// 点击是否被长按后的抑制窗口挡住
+    /// 点击是否落在「长按进入多选那一下」的短暂抑制窗口里
     private var tapSuppressed: Bool {
         Date() < suppressTapUntil
     }
@@ -299,6 +308,8 @@ struct HomeHistoryTab: View {
         guard !id.isEmpty else { return }
         if selected.contains(id) {
             selected.remove(id)
+            // 一条都不剩就退出多选，避免停在「已选 0 项」
+            if selected.isEmpty { exitSelection() }
         } else {
             selected.insert(id)
         }
@@ -307,10 +318,19 @@ struct HomeHistoryTab: View {
     private func exitSelection() {
         selecting = false
         selected = []
+        suppressTapUntil = .distantPast
+    }
+
+    /// 只吞掉「长按进入多选后紧接着同一次抬手」的那一下点击，并且只吞一次
+    /// （命中后立刻清零抑制，用户随后点别的条目立即生效）。
+    private func consumeSuppressedTap() -> Bool {
+        if !tapSuppressed { return false }
+        suppressTapUntil = .distantPast
+        return true
     }
 
     private func tapWatch(_ row: WatchRow) {
-        if tapSuppressed { return }
+        if consumeSuppressedTap() { return }
         if selecting {
             toggle(row.id)
         } else {
@@ -319,7 +339,7 @@ struct HomeHistoryTab: View {
     }
 
     private func tapRead(_ row: ReadRow) {
-        if tapSuppressed { return }
+        if consumeSuppressedTap() { return }
         if selecting {
             toggle(row.id)
         } else {
@@ -327,13 +347,14 @@ struct HomeHistoryTab: View {
         }
     }
 
-    /// 长按：立刻进入多选并选中该条，同时把随后可能到来的点击压住 0.7 秒
+    /// 长按：立刻进入多选并选中该条。
+    /// 只有「进入多选」那一下才设 0.25 秒点击抑制（已在多选里再长按只切换选中，不设抑制）。
     private func longPress(_ id: String) {
         guard !id.isEmpty else { return }
-        suppressTapUntil = Date().addingTimeInterval(0.7)
         if selecting {
             toggle(id)
         } else {
+            suppressTapUntil = Date().addingTimeInterval(0.25)
             enterSelection(id)
         }
     }

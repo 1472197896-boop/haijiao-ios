@@ -40,6 +40,10 @@ targets:
         CODE_SIGNING_ALLOWED: "NO"
         CODE_SIGNING_REQUIRED: "NO"
         CODE_SIGN_IDENTITY: ""
+        # 让 actool 真正处理 AppIcon.appiconset，否则不会编译出
+        # Assets.car，装到设备上就是默认灰图标。
+        ASSETCATALOG_COMPILER_APPICON_NAME: "AppIcon"
+        ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: "YES"
 
   HaiJiaoPlayerTests:
     type: bundle.unit-test

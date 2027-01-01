@@ -89,5 +89,31 @@
 	<!-- 本地网络访问提示（iOS 14+ 弹窗文案） -->
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>用于访问你家里的媒体服务器，播放视频。</string>
+	<!--
+	  App 图标：1024x1024 母图放在
+	  Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png，
+	  由 actool 编译进 Assets.car
+	  （build setting ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon）。
+
+	  CFBundleIconName 指向 asset catalog 里的图标名，
+	  CFBundleIconFiles 是老式的 bundle 根目录 PNG 名字列表，
+	  两种查找方式都留着，保证图标一定能被找到。
+	-->
+	<key>CFBundleIcons</key>
+	<dict>
+		<key>CFBundlePrimaryIcon</key>
+		<dict>
+			<key>CFBundleIconName</key>
+			<string>AppIcon</string>
+			<key>CFBundleIconFiles</key>
+			<array>
+				<string>AppIcon</string>
+			</array>
+		</dict>
+	</dict>
+	<key>CFBundleIconFiles</key>
+	<array>
+		<string>AppIcon</string>
+	</array>
 </dict>
 </plist>

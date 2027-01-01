@@ -63,6 +63,10 @@ jobs:
           tail -60 /tmp/archive.log
 
       - name: Export ipa (unsigned)
+        # 未签名导出必须填 Team ID，公开仓库没有签名证书，这一步**必然失败**，
+        # 但 CI 本来就走「未签名 Payload zip」路线，所以让它失败也不要让
+        # 整个 run 变红。
+        continue-on-error: true
         run: |
           set -euo pipefail
           mkdir -p build/ipa

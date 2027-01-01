@@ -3,11 +3,23 @@
 <plist version="1.0">
 <dict>
 	<!--
-	  仅给本地「有签名证书」时用。CI 走未签名 Payload zip，不用这个文件。
+	  **CI 不使用这个文件。**
 
-	  method 必须是合法值：app-store / ad-hoc / package / enterprise /
-	  development / developer-id / mac-application。
-	  写 "release" 会直接报 Invalid value for method。
+	  GitHub Actions 的 workflow 走的是「未签名 Payload zip」路线：
+	  archive 出 .app -> 打包成 Payload/HaiJiaoPlayer.app -> zip，
+	  拿到本机后用全能签之类的工具重签安装。
+
+	  这个 plist 只在你**本机有证书和 Team ID** 时手工跑
+	  `xcodebuild -exportArchive` 才有用。
+
+	  注意：
+	  1. 未签名导出必须有非空 teamID，空的会直接报
+	     `exportArchive "teamID" should be non-empty`。
+	     公开仓库拿不到 Team ID，所以 CI 的 Export 步骤标了
+	     continue-on-error —— 它失败是预期行为，不影响产物。
+	  2. method 必须是合法值：app-store / ad-hoc / package / enterprise /
+	     development / developer-id / mac-application。
+	     写 "release" 会直接报 Invalid value for method。
 	-->
 	<key>method</key>
 	<string>development</string>

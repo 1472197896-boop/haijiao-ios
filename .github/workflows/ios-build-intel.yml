@@ -1,12 +1,9 @@
-name: iOS Build (intel)
+name: iOS Build (Intel)
 
-# 备用：macOS Intel runner 池。
-# 公开仓库免费额度里 Intel 池（macos-13 / macos-15-large 等）通常比 arm64 池好排。
-# 只允许手动触发，避免和主 workflow 抢同一个 arm64 队列。
+# Intel 池是独立于 arm64 的机器队列，好排得多。
+# 公开仓库用 standard runner 免费。
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
 
 jobs:
   build:
@@ -58,6 +55,10 @@ jobs:
           tail -60 /tmp/archive.log
 
       - name: Export ipa (unsigned)
+        # 未签名导出必须填 Team ID，公开仓库没有签名证书，这一步**必然失败**，
+        # 但 CI 本来就走「未签名 Payload zip」路线，所以让它失败也不要让
+        # 整个 run 变红。
+        continue-on-error: true
         run: |
           set -euo pipefail
           mkdir -p build/ipa
@@ -78,17 +79,15 @@ jobs:
             mkdir -p build/Payload
             cp -R "$APP" build/Payload/
             (cd build && ditto -c -k --keepParent Payload HaiJiaoPlayer-app.zip)
-            echo "Payload zip ready"
+            echo 'Payload zip ready'
             ls -la build/
-          else
-            echo "no .app found (archive step may have failed)"
           fi
 
       - name: Upload artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: HaiJiaoPlayer-unsigned-intel
+          name: HaiJiaoPlayer-unsigned
           path: |
             build/ipa
             build/HaiJiaoPlayer-app.zip

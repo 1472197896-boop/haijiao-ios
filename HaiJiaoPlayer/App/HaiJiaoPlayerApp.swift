@@ -52,7 +52,10 @@ public struct RootView: View {
         }
         .task {
             // 启动探测 3 秒超时（对应安卓版 probeClient）
-            let ok = await APIClient().ping(baseUrl: settings.serverURL)
+            // 先在 @MainActor 上取出地址，再进异步探测：避免 @Sendable 闭包
+            // 跨隔离去读 @MainActor 状态的并发告警。
+            let base = settings.serverURL
+            let ok = await APIClient().ping(baseUrl: base)
             reachable = ok
             probing = false
         }

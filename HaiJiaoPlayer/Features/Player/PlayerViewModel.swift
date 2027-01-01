@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 import AVFoundation
 import MediaPlayer
 
@@ -47,6 +48,10 @@ public final class PlayerViewModel: ObservableObject {
             return
         }
 
+        // 配置音频会话：不配的话静音键打开时没声音，也无法后台/画中画播放
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        try? AVAudioSession.sharedInstance().setActive(true)
+
         let asset = AVURLAsset(url: u)
         let newItem = AVPlayerItem(asset: asset)
         // 音调不变（倍速时人声不跑调）
@@ -64,8 +69,12 @@ public final class PlayerViewModel: ObservableObject {
                 switch item.status {
                 case .readyToPlay:
                     self.isBuffering = false
-                    self.durationMs = Int64(item.duration.seconds * 1000)
-                    if self.durationMs.isNaN { self.durationMs = 0 }
+                    let secs = item.duration.seconds
+                    if secs.isFinite && secs > 0 {
+                        self.durationMs = Int64(secs * 1000)
+                    } else {
+                        self.durationMs = 0
+                    }
                     // 恢复上次进度（看完则从头）
                     let resume = self.store.resumePosition(for: cleanUrl)
                     if resume > 0 {
@@ -191,14 +200,21 @@ public final class PlayerViewModel: ObservableObject {
 
     // MARK: - 清理
 
-    deinit {
+    /// 离开播放页时显式清理。
+    ///
+    /// 不用 deinit：`@MainActor` 类的 `deinit` 是非隔离的，
+    /// 在里面碰 MainActor 隔离状态在严格并发下会报错。
+    public func teardown() {
         if let timeObserver, let p = player {
             p.removeTimeObserver(timeObserver)
+            self.timeObserver = nil
         }
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
+            self.endObserver = nil
         }
         progressTimer?.invalidate()
+        progressTimer = nil
     }
 }
 
@@ -217,13 +233,13 @@ final class SystemVolumeHelper {
     private init() {}
 
     func setVolume(_ value: Float) {
-        DispatchQueue.main.async {
-            self.ensureView()
-            guard let slider = self.mpVolumeView?.subviews.compactMap({ $0 as? UISlider }).first else { return }
-            // 必须在主线程、且分几步设置，否则系统不会立即生效
-            slider.setValue(value, animated: false)
-            slider.sendActions(for: .valueChanged)
-        }
+        // 本类是 @MainActor，调用方（PlayerViewModel）也保证在主线程，直接同步执行。
+        // 原来用 DispatchQueue.main.async 包了一层：@MainActor 类在非隔离闭包里
+        // 访问自身隔离状态，Swift 6 / 严格并发下是错误，这里去掉。
+        ensureView()
+        guard let slider = mpVolumeView?.subviews.compactMap({ $0 as? UISlider }).first else { return }
+        slider.setValue(value, animated: false)
+        slider.sendActions(for: .valueChanged)
     }
 
     private func ensureView() {

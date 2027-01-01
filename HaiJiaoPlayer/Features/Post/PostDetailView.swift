@@ -37,8 +37,8 @@ public struct PostDetailView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    ForEach(Array(content.blocks.enumerated()), id: \.offset) { idx, block in
-                        blockView(block, content: content, index: idx)
+                    ForEach(content.blocks.indices, id: \.self) { idx in
+                        blockView(content.blocks[idx], content: content, index: idx)
                     }
                 } else if model.loading {
                     ProgressView().frame(maxWidth: .infinity).padding(.top, 40)
@@ -106,7 +106,7 @@ public struct PostDetailView: View {
                     Image(systemName: "play.circle.fill").font(.title2)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("▶ 播放视频").font(.body)
-                        Text(url.lastPathComponent)
+                        Text((url as NSString).lastPathComponent)
                             .font(.caption).foregroundStyle(.secondary)
                             .lineLimit(1)
                     }

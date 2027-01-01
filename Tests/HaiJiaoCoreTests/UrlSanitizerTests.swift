@@ -1,5 +1,10 @@
 import XCTest
+// SwiftPM 下模块叫 HaiJiaoCore；Xcode 工程里的测试 target 只能看到 App 模块 HaiJiaoPlayer
+#if canImport(HaiJiaoCore)
 @testable import HaiJiaoCore
+#else
+@testable import HaiJiaoPlayer
+#endif
 
 /// UrlSanitizer 的单元测试。
 ///

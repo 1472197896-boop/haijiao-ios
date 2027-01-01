@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import AVFoundation
 import MediaPlayer
 
@@ -123,7 +124,10 @@ public struct PlayerView: View {
                 .contentShape(Rectangle())
                 .gesture(dragGesture)
                 .simultaneousGesture(magnifyGesture)
-                .onTapGesture(count: 2) { handleDoubleTap() }
+                .onTapGesture(count: 2, coordinateSpace: .local) { location in
+                    lastTapX = Double(location.x)
+                    handleDoubleTap()
+                }
                 .onTapGesture { handleSingleTap() }
 
             // ---- 快进/快退反馈 ----
@@ -194,7 +198,10 @@ public struct PlayerView: View {
             model.attach(settings: settings)
             await model.play()
         }
-        .onDisappear { model.persistNow() }
+        .onDisappear {
+            model.persistNow()
+            model.teardown()
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { model.persistNow() }
         }

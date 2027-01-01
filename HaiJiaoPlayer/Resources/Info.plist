@@ -23,10 +23,7 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UILaunchScreen</key>
-	<dict>
-		<key>UIColorName</key>
-		<string></string>
-	</dict>
+	<dict/>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
@@ -76,6 +73,9 @@
 				<true/>
 			</dict>
 		</dict>
+		<!-- 媒体（AVPlayer）走明文 HTTP，即使域名不在上面的例外里也放行 -->
+		<key>NSAllowsArbitraryLoadsForMedia</key>
+		<true/>
 		<!-- 兜底：局域网 .local / Bonjour 主机名 -->
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
@@ -89,8 +89,5 @@
 	<!-- 本地网络访问提示（iOS 14+ 弹窗文案） -->
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>用于访问你家里的媒体服务器，播放视频。</string>
-	<!-- 允许明文 HTTP（与上面的 ATS 例外配套） -->
-	<key>NSAllowsArbitraryLoadsInMedia</key>
-	<true/>
 </dict>
 </plist>

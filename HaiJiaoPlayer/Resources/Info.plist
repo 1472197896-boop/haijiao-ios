@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh_CN</string>
+	<key>CFBundleDisplayName</key>
+	<string>海角</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<key>UILaunchScreen</key>
+	<dict>
+		<key>UIColorName</key>
+		<string></string>
+	</dict>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+	</dict>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>UIUserInterfaceStyle</key>
+	<string>Light</string>
+
+	<!--
+	  ATS（App Transport Security）配置 —— 访问局域网明文 HTTP 的关键。
+
+	  结论（重要）：
+	  1. `NSAllowsLocalNetworking = true` 只对 **.local 主机名 / Bonjour / IP 字面量**
+	     中的一部分情况生效，对 **裸 IP（如 192.168.8.210）** 判定不可靠，
+	     很多 iOS 版本上依然会被 ATS 拦截（报 -1022 / "unsupported URL"）。
+	  2. **裸 IP 必须用 `NSExceptionDomains`**，按 IP 字符串当 key，
+	     里面写 `NSExceptionAllowsInsecureHTTPLoads = true`。
+	  3. 用户改了服务器地址 → 需要把新 IP 也加进来（见 README「换服务器地址」一节）。
+
+	  下面同时给了默认服务器 192.168.8.210 的例外，以及 localhost（本地调试用）。
+	-->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSExceptionDomains</key>
+		<dict>
+			<key>192.168.8.210</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+				<key>NSIncludesSubdomains</key>
+				<true/>
+			</dict>
+			<key>localhost</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+			</dict>
+			<key>127.0.0.1</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+			</dict>
+		</dict>
+		<!-- 兜底：局域网 .local / Bonjour 主机名 -->
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+
+	<!-- 允许通过局域网播放在电视/音箱上显示（AirPlay） -->
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
+	<!-- 本地网络访问提示（iOS 14+ 弹窗文案） -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>用于访问你家里的媒体服务器，播放视频。</string>
+	<!-- 允许明文 HTTP（与上面的 ATS 例外配套） -->
+	<key>NSAllowsArbitraryLoadsInMedia</key>
+	<true/>
+</dict>
+</plist>

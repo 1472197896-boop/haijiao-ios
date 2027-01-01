@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  无签名导出配置（CI 用）。
+	  method: "release" 表示导出 Release 配置；signingStyle: manual 且 teamID 为空
+	  → 导出的 .ipa **不含签名信息**，用户自己用全能签重签即可。
+
+	  如果用户在 Mac 上用自己的证书签名，把 teamID 换成自己的 Team ID，
+	  并把 signingCertificate 设为 "Apple Development" 或 "Apple Distribution"。
+	-->
+	<key>method</key>
+	<string>release</string>
+	<key>signingStyle</key>
+	<string>manual</string>
+	<key>teamID</key>
+	<string></string>
+	<key>signingCertificate</key>
+	<string></string>
+	<key>provisioningProfiles</key>
+	<dict/>
+	<key>compileBitcode</key>
+	<false/>
+	<key>stripSwiftSymbols</key>
+	<true/>
+</dict>
+</plist>

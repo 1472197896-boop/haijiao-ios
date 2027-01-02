@@ -116,10 +116,22 @@ public enum MediaUrlPolicy {
         return LanHostPolicy.isLanHost(host)
     }
 
-    /// 取 URL 的协议（小写）；相对地址 / 协议相对地址返回 nil。
+    /// 取 URL 的协议（小写）；相对地址 / 协议相对地址 / 根相对地址返回 nil。
+    ///
+    /// 1.3.0 修正：按 RFC 3986 §3.1 识别 scheme
+    /// `scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"`，
+    /// 也就是**不要求后面跟 `//`** —— `data:` / `blob:` / `javascript:` / `mailto:` /
+    /// `file:` 这类"无 `//` 的协议"同样要能识别出来（之前只认 `"://"`，
+    /// 导致 `data:image/png;base64,…` 被当成相对路径去拼 base）。
+    ///
+    /// 反例（都要返回 nil，按相对路径处理）：
+    ///  - `//host/path`（协议相对，首字符是 `/` 不是字母）
+    ///  - `/a/b:c.jpg`（冒号前有 `/`，不是 scheme）
+    ///  - `a/b.mp4?t=1:2`（冒号前有 `?`）
+    ///  - `01:23.mp4`（首字符不是字母）
     public static func scheme(of url: String) -> String? {
-        guard let r = url.range(of: "://") else { return nil }
-        let head = String(url[url.startIndex..<r.lowerBound])
+        guard let colon = url.firstIndex(of: ":") else { return nil }
+        let head = String(url[url.startIndex..<colon])
         guard !head.isEmpty else { return nil }
         var isFirst = true
         for u in head.unicodeScalars {
@@ -136,9 +148,22 @@ public enum MediaUrlPolicy {
         return head.lowercased()
     }
 
-    /// 取 URL 的主机部分（去掉凭据、端口、IPv6 方括号）。相对地址返回 nil。
+    /// 是不是「带 `//` 的分层地址」（`scheme://host…`）。
+    ///
+    /// `data:` / `mailto:` 这类**没有** `//` 的协议返回 false —— 它们没有 host 可解析。
+    public static func isHierarchical(_ url: String) -> Bool {
+        guard let scheme = Self.scheme(of: url), let colon = url.firstIndex(of: ":") else { return false }
+        let after = url[url.index(after: colon)...]
+        return after.hasPrefix("//") && !scheme.isEmpty
+    }
+
+    /// 取 URL 的主机部分（去掉凭据、端口、IPv6 方括号）。
+    ///
+    /// 只有「带 `//` 的分层地址」（`scheme://host…`）才有 host：
+    /// 相对地址 / 协议相对地址 / 根相对地址，以及 `data:` / `mailto:` / `javascript:`
+    /// 这类无 `//` 的协议都返回 nil。
     public static func host(of url: String) -> String? {
-        guard let r = url.range(of: "://") else { return nil }
+        guard isHierarchical(url), let r = url.range(of: "://") else { return nil }
         var rest = String(url[r.upperBound...])
         if let cut = rest.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) {
             rest = String(rest[rest.startIndex..<cut])

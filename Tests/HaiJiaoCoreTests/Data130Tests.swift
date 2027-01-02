@@ -52,6 +52,34 @@ final class Data130Tests: XCTestCase {
         XCTAssertNil(MediaUrlResolver.resolveMediaUrl("data:image/png;base64,AAAA", baseUrl: postURL))
     }
 
+    /// 1.3.0 回归（首轮 SwiftPM 失败）：**没有 `//` 的协议**也必须识别成 scheme。
+    /// `data:` / `blob:` / `javascript:` / `mailto:` / `file:` 一律 nil，
+    /// 不能被当成相对路径去拼 base。
+    func testResolveSchemeWithoutSlashesReturnsNil() {
+        let srcs = [
+            "data:image/png;base64,AAAA",
+            "data:text/plain;charset=utf-8,hi",
+            "blob:https://example.invalid/1234",
+            "javascript:alert(1)",
+            "mailto:someone@example.invalid",
+            "file:///tmp/a.mp4",
+            "file:/tmp/a.mp4",
+            "http:example.invalid/a.mp4",   // 缺 // 的 http 也不拼相对路径
+            "https:/example.invalid/a.mp4", // 只有一个 /
+        ]
+        for src in srcs {
+            XCTAssertNil(MediaUrlResolver.resolveMediaUrl(src, baseUrl: postURL), src)
+        }
+    }
+
+    /// 相对路径里带冒号（不是 scheme）时仍然按相对路径解析
+    func testResolveRelativeWithColonInNameStillResolves() {
+        let out = MediaUrlResolver.resolveMediaUrl("01:23.mp4", baseUrl: postURL)
+        XCTAssertEqual(out, "http://192.168.8.210:18765/%E5%B8%96%E5%AD%90/01:23.mp4")
+        let out2 = MediaUrlResolver.resolveMediaUrl("/a/b:c.jpg", baseUrl: postURL)
+        XCTAssertEqual(out2, "http://192.168.8.210:18765/a/b:c.jpg")
+    }
+
     // MARK: - MediaUrlResolver：根相对
 
     func testResolveRootRelativeFromOriginRoot() {
@@ -142,6 +170,53 @@ final class Data130Tests: XCTestCase {
         XCTAssertEqual(MediaUrlResolver.encodePathSegment("中文"), "%E4%B8%AD%E6%96%87")
     }
 
+    // MARK: - MediaUrlPolicy.scheme(of:)（RFC 3986）
+
+    func testSchemeOfRecognizesRFC3986Schemes() {
+        XCTAssertEqual(MediaUrlPolicy.scheme(of: "http://192.168.8.210:18765/a.jpg"), "http")
+        XCTAssertEqual(MediaUrlPolicy.scheme(of: "HTTPS://example.invalid/a.jpg"), "https")
+        XCTAssertEqual(MediaUrlPolicy.scheme(of: "ftp://192.168.8.210/a.mp4"), "ftp")
+        // 无 // 的协议
+        XCTAssertEqual(MediaUrlPolicy.scheme(of: "data:image/png;base64,AAAA"), "data")
+        XCTAssertEqual(MediaUrlPolicy.scheme(of: "blob:https://example.invalid/1234"), "blob")
+        XCTAssertEqual(MediaUrlPolicy.scheme(of: "javascript:alert(1)"), "javascript")
+        XCTAssertEqual(MediaUrlPolicy.scheme(of: "mailto:someone@example.invalid"), "mailto")
+        XCTAssertEqual(MediaUrlPolicy.scheme(of: "file:/tmp/a.mp4"), "file")
+        XCTAssertEqual(MediaUrlPolicy.scheme(of: "web+app:thing"), "web+app")
+        XCTAssertEqual(MediaUrlPolicy.scheme(of: "a-b.c:d"), "a-b.c")
+    }
+
+    func testSchemeOfRejectsNonSchemes() {
+        // 相对 / 协议相对 / 根相对
+        XCTAssertNil(MediaUrlPolicy.scheme(of: "a.mp4"))
+        XCTAssertNil(MediaUrlPolicy.scheme(of: "../a.mp4"))
+        XCTAssertNil(MediaUrlPolicy.scheme(of: "/a/b.jpg"))
+        XCTAssertNil(MediaUrlPolicy.scheme(of: "//cdn.example.invalid/a.jpg"))
+        // 冒号前不合法
+        XCTAssertNil(MediaUrlPolicy.scheme(of: "01:23.mp4"))
+        XCTAssertNil(MediaUrlPolicy.scheme(of: "a/b:c.jpg"))
+        XCTAssertNil(MediaUrlPolicy.scheme(of: "a.mp4?t=1:2"))
+        XCTAssertNil(MediaUrlPolicy.scheme(of: ":nope"))
+        XCTAssertNil(MediaUrlPolicy.scheme(of: "中文:x"))
+    }
+
+    func testIsHierarchicalAndHostOf() {
+        XCTAssertTrue(MediaUrlPolicy.isHierarchical("http://192.168.8.210:18765/a.jpg"))
+        XCTAssertTrue(MediaUrlPolicy.isHierarchical("https://example.invalid/a.jpg"))
+        XCTAssertFalse(MediaUrlPolicy.isHierarchical("data:image/png;base64,AAAA"))
+        XCTAssertFalse(MediaUrlPolicy.isHierarchical("mailto:someone@example.invalid"))
+        XCTAssertFalse(MediaUrlPolicy.isHierarchical("//cdn.example.invalid/a.jpg"))
+        XCTAssertFalse(MediaUrlPolicy.isHierarchical("/a/b.jpg"))
+
+        XCTAssertEqual(MediaUrlPolicy.host(of: "http://192.168.8.210:18765/a.jpg"), "192.168.8.210")
+        XCTAssertEqual(MediaUrlPolicy.host(of: "https://example.invalid/a.jpg"), "example.invalid")
+        XCTAssertEqual(MediaUrlPolicy.host(of: "http://[::1]:8080/a.jpg"), "::1")
+        XCTAssertNil(MediaUrlPolicy.host(of: "data:image/png;base64,AAAA"))
+        XCTAssertNil(MediaUrlPolicy.host(of: "mailto:someone@example.invalid"))
+        XCTAssertNil(MediaUrlPolicy.host(of: "//cdn.example.invalid/a.jpg"))
+        XCTAssertNil(MediaUrlPolicy.host(of: "/a/b.jpg"))
+    }
+
     // MARK: - MediaUrlPolicy
 
     func testMediaPolicyBlocksPublicPlainHTTP() {
@@ -169,6 +244,31 @@ final class Data130Tests: XCTestCase {
 
     func testMediaPolicyAllowPublicHttpFlag() {
         XCTAssertTrue(MediaUrlPolicy.isAllowedMediaUrl("http://example.invalid/a.jpg", allowPublicHttp: true))
+    }
+
+    /// 非 http/https 协议不归媒体策略管（由 `MediaUrlResolver` 拦成 nil），策略本身放行
+    func testMediaPolicyAllowsNonHTTPSchemes() {
+        XCTAssertTrue(MediaUrlPolicy.isAllowedMediaUrl("data:image/png;base64,AAAA", allowPublicHttp: false))
+        XCTAssertTrue(MediaUrlPolicy.isAllowedMediaUrl("blob:https://example.invalid/1234", allowPublicHttp: false))
+        XCTAssertTrue(MediaUrlPolicy.isAllowedMediaUrl("file:///tmp/a.mp4", allowPublicHttp: false))
+    }
+
+    /// 帖子页里 `src="data:…"` 的图片/视频不再被拼成假地址（会被跳过）
+    func testParseSkipsDataURIBlocks() {
+        let html = """
+        <html><body><main>
+          <h1>标题</h1>
+          <p>正文</p>
+          <img src="data:image/png;base64,AAAA" alt="内嵌">
+          <video src="data:video/mp4;base64,AAAA"></video>
+          <img src="../../照片/ok.jpg" alt="正常">
+        </main></body></html>
+        """
+        let c = PostContentParser.parse(postHtml: html, postUrl: postURL)
+        XCTAssertEqual(c.images.count, 1)
+        XCTAssertEqual(c.videos.count, 0)
+        XCTAssertTrue(c.images[0].hasPrefix("http://192.168.8.210:18765/"))
+        XCTAssertTrue(c.images[0].contains("%E7%85%A7%E7%89%87"))
     }
 
     // MARK: - 内网主机判定

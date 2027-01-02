@@ -200,9 +200,13 @@ final class Player130Tests: XCTestCase {
         XCTAssertEqual(PlayerErrorClassifier.classify(message: "The Internet connection appears to be offline."), .network)
         XCTAssertEqual(PlayerErrorClassifier.classify(message: "不支持的视频格式"), .format)
         XCTAssertEqual(PlayerErrorClassifier.classify(message: "The decoder could not decode this file format."), .format)
-        XCTAssertEqual(PlayerErrorClassifier.classify(message: "something odd happened"), .unknown)
+        // 文案兜底只认关键词：看不出来时返回 nil（三参 `classify(signatures:message:)` 才兜底 .unknown）
+        XCTAssertNil(PlayerErrorClassifier.classify(message: "something odd happened"))
         XCTAssertNil(PlayerErrorClassifier.classify(message: ""))
         XCTAssertNil(PlayerErrorClassifier.classify(message: nil))
+        // 三参重载（生产调用路径）会把认不出来的错误归到 .unknown
+        XCTAssertEqual(PlayerErrorClassifier.classify(signatures: [], message: "something odd happened"), .unknown)
+        XCTAssertEqual(PlayerErrorClassifier.classify(signatures: [], message: nil), .unknown)
     }
 
     func testOnlyNetworkKindIsAutoRetryable() {
@@ -603,8 +607,9 @@ final class Player130Tests: XCTestCase {
                                          videoIndex: 1, videoTotal: 3, retryCount: 1)
         let lines = PlayerDiagnosticsRules.summaryLines(snapshot)
         let joined = lines.joined(separator: "\n")
+        // durationLabel：< 1000ms 显示毫秒，>= 1000ms 显示秒（0.1s 精度）
         XCTAssertTrue(joined.contains("准备耗时：420ms"))
-        XCTAssertTrue(joined.contains("首帧耗时：0.9s"))
+        XCTAssertTrue(joined.contains("首帧耗时：900ms"))
         XCTAssertTrue(joined.contains("缓冲次数：2"))
         XCTAssertTrue(joined.contains("累计缓冲：1.2s"))
         XCTAssertTrue(joined.contains("分辨率：1280×720"))

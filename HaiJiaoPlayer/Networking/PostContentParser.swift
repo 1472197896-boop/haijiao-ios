@@ -206,10 +206,13 @@ public enum MediaUrlResolver {
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
             return UrlSanitizer.fix(raw)
         }
-        // 其它协议（ftp: / file: / data: …）不是可播媒体地址
-        if let scheme = MediaUrlPolicy.scheme(of: raw), scheme != "http", scheme != "https" {
-            return nil
-        }
+        // 其它协议（ftp: / file: / data: / blob: / javascript: / mailto: …）不是可播媒体地址。
+        //
+        // 注意 `MediaUrlPolicy.scheme(of:)` 按 RFC 3986 识别，**不要求 `//`**，
+        // 所以 `data:image/png;base64,…` 这类也会被拦住（返回 nil），
+        // 不会被当成相对路径去拼 base。绝对 http/https 已在上面返回，
+        // 剩下的任何「带协议」的写法（含缺 `//` 的 `http:xxx`）一律 nil。
+        if MediaUrlPolicy.scheme(of: raw) != nil { return nil }
 
         guard let base = parseBase(baseUrl) else { return nil }
 

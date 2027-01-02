@@ -26,10 +26,21 @@ public let PlaybackSpeeds: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0]
 @MainActor
 public struct PlayerView: View {
 
-    let url: String
-    let title: String
-    let author: String
-    let date: String
+    // ---- 1.3.0：当前播放的视频与同帖 playlist（切段时在同一个 View 里重载，不重复入栈）----
+    @State private var title: String
+    @State private var author: String
+    @State private var date: String
+    @State private var postTitle: String
+    @State private var postUrl: String
+    @State private var playlist: [PlayerPlaylistEntry]
+    /// 当前段在 playlist 里的下标（-1 = 不在 playlist 里）
+    @State private var playlistIndex: Int
+    /// 自动连播（默认关）
+    @State private var autoAdvance = false
+    @State private var autoAdvanceCountdown = PlayerAutoAdvanceCountdown()
+    @State private var autoAdvanceTask: Task<Void, Never>?
+    @State private var showBookmarks = false
+    @State private var showDiagnostics = false
 
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.dismiss) private var dismiss
@@ -73,12 +84,29 @@ public struct PlayerView: View {
     @State private var feedbackTask: Task<Void, Never>?
     @State private var toastTask: Task<Void, Never>?
 
-    public init(url: String, title: String, author: String = "", date: String = "") {
-        self.url = url
-        self.title = title
-        self.author = author
-        self.date = date
-        _model = StateObject(wrappedValue: PlayerViewModel(url: url))
+    /// - Parameters:
+    ///   - url: 当前要播的视频直链
+    ///   - title / author / date: 展示用的元数据（1.1.1 起就有，保留）
+    ///   - playlist: 同帖的视频列表（可选；为空 / 只有一条时「上一段 / 下一段 / 自动连播」不出现）
+    ///   - postTitle: 帖子标题（进度元数据用）
+    ///   - postUrl: 帖子页地址（可选，进度元数据用）
+    public init(url: String, title: String, author: String = "", date: String = "",
+                playlist: [(url: String, title: String)] = [],
+                postTitle: String = "", postUrl: String = "") {
+        let entries = PlayerPlaylistRules.normalized(
+            playlist.map { PlayerPlaylistEntry(url: $0.url, title: $0.title) }
+        )
+        let found = PlayerPlaylistRules.index(of: url, in: entries)
+        let index = found ?? -1
+        let current = found.map { entries[$0].url } ?? url
+        _title = State(initialValue: title)
+        _author = State(initialValue: author)
+        _date = State(initialValue: date)
+        _postTitle = State(initialValue: postTitle)
+        _postUrl = State(initialValue: postUrl)
+        _playlist = State(initialValue: entries)
+        _playlistIndex = State(initialValue: index)
+        _model = StateObject(wrappedValue: PlayerViewModel(url: current))
     }
 
     public var body: some View {
@@ -86,8 +114,10 @@ public struct PlayerView: View {
             Color.black.ignoresSafeArea()
 
             // ---- 视频画面（AVPlayerLayer；小窗也用同一个 layer）----
+            // VoiceOver 交给上层手势层（带标签和动作），画面本身不重复播报
             PlayerLayerView(player: model.player, pip: pip, fill: fillVideo)
                 .ignoresSafeArea()
+                .accessibilityHidden(true)
 
             // ---- 手势层（单击 / 双击 / 拖动 / 长按）----
             gestureLayer
@@ -109,6 +139,10 @@ public struct PlayerView: View {
         // 这样它永远不会挡住底层 gestureLayer 的点击。
         .overlay(alignment: .bottomLeading) { unlockOverlay }
         .overlay(alignment: .leading) { lockOverlay }
+        // 1.3.0：全屏播放器也自带一层屏幕保护遮罩（无痕 / 屏幕保护联动，见 PrivacyShieldOverlay）
+        .overlay { PrivacyShieldOverlay() }
+        .sheet(isPresented: $showBookmarks) { bookmarksSheet }
+        .sheet(isPresented: $showDiagnostics) { diagnosticsSheet }
         .statusBarHidden(true)
         .navigationBarBackButtonHidden(true)
         .background(Color.black)
@@ -117,6 +151,9 @@ public struct PlayerView: View {
         }
         .task {
             model.attach(settings: settings)
+            model.setMetadata(postUrl: postUrl, postTitle: postTitle.isEmpty ? title : postTitle,
+                              author: author, date: date,
+                              videoIndex: playlistMetadata.index, videoTotal: playlistMetadata.total)
             autoRotateEnabled = settings.autoRotate
             UIDevice.current.beginGeneratingDeviceOrientationNotifications()
             applyOrientationOnEnter(autoRotate: autoRotateEnabled)
@@ -132,6 +169,20 @@ public struct PlayerView: View {
             guard message != nil else { return }
             if let message = message { showToast(message) }
             pip.clearMessage()
+            // 小窗启动失败：如果不在前台，重新检查停声（不能残留声音）
+            if scenePhase != .active, !pip.isActive {
+                model.handlePiPStateChange(isActive: false, isForeground: false)
+            }
+        }
+        .onChange(of: pip.isActive) { _, active in
+            handlePiPStateChange(active)
+        }
+        .onChange(of: model.didFinishNaturally) { _, finished in
+            if finished {
+                handlePlaybackEnded()
+            } else {
+                cancelAutoAdvance()
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
             handleDeviceRotation()
@@ -139,6 +190,85 @@ public struct PlayerView: View {
         .onDisappear {
             cleanupOnDisappear()
         }
+    }
+
+    // MARK: - playlist 元数据
+
+    /// 存进进度的视频序号元数据（只有 playlist 多于 1 条才写）
+    private var playlistMetadata: (index: Int?, total: Int?) {
+        PlayerPlaylistRules.progressMetadata(currentIndex: playlistIndex, count: playlist.count)
+    }
+
+    /// 有没有下一段 / 上一段（没有 playlist 时全部 nil）
+    private var nextIndex: Int? {
+        PlayerPlaylistRules.nextIndex(current: playlistIndex, count: playlist.count)
+    }
+
+    private var previousIndex: Int? {
+        PlayerPlaylistRules.previousIndex(current: playlistIndex, count: playlist.count)
+    }
+
+    private var hasPlaylistNavigation: Bool {
+        playlist.count > 1
+    }
+
+    /// 切到 playlist 的某一段：先落进度 / 停旧播放器，再换地址（同一视图内重载）
+    private func switchToPlaylistItem(at index: Int) {
+        guard playlist.indices.contains(index) else { return }
+        cancelAutoAdvance()
+        cancelTouch()
+        let entry = playlist[index]
+        playlistIndex = index
+        title = entry.title.isEmpty ? (postTitle.isEmpty ? "播放" : postTitle) : entry.title
+        let meta = playlistMetadata
+        model.switchVideo(url: entry.url, title: title, author: author, date: date,
+                          postUrl: postUrl, postTitle: postTitle.isEmpty ? title : postTitle,
+                          videoIndex: meta.index, videoTotal: meta.total)
+        withAnimation(.easeInOut(duration: 0.2)) { showControls = true }
+        showToast("第 \(index + 1)/\(playlist.count) 段")
+        scheduleHideControls()
+    }
+
+    private func playNextItem() {
+        guard let next = nextIndex else { return }
+        switchToPlaylistItem(at: next)
+    }
+
+    private func playPreviousItem() {
+        guard let previous = previousIndex else { return }
+        switchToPlaylistItem(at: previous)
+    }
+
+    // MARK: - 播放结束（重播 / 自动连播倒计时）
+
+    private func handlePlaybackEnded() {
+        withAnimation(.easeInOut(duration: 0.2)) { showControls = true }
+        hideTask?.cancel()
+        // 自动连播默认关；开了并且还有下一段才倒计时 3 秒（可取消）
+        guard PlayerPlaylistRules.shouldAutoAdvance(autoAdvanceEnabled: autoAdvance,
+                                                   finishedNaturally: true,
+                                                   hasNext: nextIndex != nil) else {
+            cancelAutoAdvance()
+            return
+        }
+        autoAdvanceCountdown.start(seconds: PlayerAutoAdvanceCountdown.defaultSeconds)
+        autoAdvanceTask?.cancel()
+        autoAdvanceTask = Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled else { return }
+                if autoAdvanceCountdown.tick() {
+                    if let next = nextIndex { switchToPlaylistItem(at: next) }
+                    return
+                }
+            }
+        }
+    }
+
+    private func cancelAutoAdvance() {
+        autoAdvanceTask?.cancel()
+        autoAdvanceTask = nil
+        autoAdvanceCountdown.cancel()
     }
 
     // MARK: - 覆盖层
@@ -179,16 +309,169 @@ public struct PlayerView: View {
             ProgressView().tint(.white).allowsHitTesting(false)
         }
 
-        // 错误
-        if let error = model.errorMessage {
+        // 网络类错误第一次自动重试中（不打扰用户）
+        if model.isAutoRetrying {
             VStack(spacing: 8) {
-                Text("播放失败").font(.headline).foregroundStyle(.white)
-                Text(error).font(.caption).foregroundStyle(Color.white.opacity(0.7))
+                ProgressView().tint(.white)
+                Text("网络不稳定，正在重试…")
+                    .font(.footnote)
+                    .foregroundStyle(.white)
             }
-            .padding(24)
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color.black.opacity(0.8)))
+            .padding(.horizontal, 20).padding(.vertical, 16)
+            .background(RoundedRectangle(cornerRadius: 12).fill(Color.black.opacity(0.72)))
             .allowsHitTesting(false)
         }
+
+        // 错误：中文分类 + 「重试 / 返回」（按钮要能点，所以这里不能 allowsHitTesting(false)）
+        if let error = model.errorMessage, !model.isAutoRetrying {
+            errorPanel(error)
+        }
+
+        // 播放结束：「重播」+（开了自动连播时的）3 秒倒计时
+        if model.didFinishNaturally {
+            playbackEndedPanel
+        }
+
+        // 续播提示：几秒内可以点「从头播放」
+        if let resumeMs = model.resumePromptMs {
+            resumePromptPanel(resumeMs)
+        }
+    }
+
+    /// 错误面板：中文分类标题 + 原因 + 「重试 / 返回」
+    private func errorPanel(_ message: String) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.title2)
+                .foregroundStyle(Color.orange)
+            Text(model.errorKind?.title ?? "播放失败")
+                .font(.headline)
+                .foregroundStyle(.white)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(Color.white.opacity(0.75))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 12) {
+                if model.canRetry {
+                    Button {
+                        model.retry()
+                        scheduleHideControls()
+                    } label: {
+                        Text("重试")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 22).padding(.vertical, 10)
+                            .background(Capsule().fill(Color.accentColor))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("重试播放")
+                }
+                Button {
+                    dismiss()
+                } label: {
+                    Text("返回")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 22).padding(.vertical, 10)
+                        .background(Capsule().fill(Color.white.opacity(0.2)))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("返回上一页")
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: 320)
+        .background(RoundedRectangle(cornerRadius: 14).fill(Color.black.opacity(0.85)))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("播放失败：\(model.errorKind?.title ?? "未知错误")")
+    }
+
+    /// 播放结束面板：重播（先 seek 0 再播）+ 自动连播倒计时
+    private var playbackEndedPanel: some View {
+        VStack(spacing: 12) {
+            Button {
+                cancelAutoAdvance()
+                model.replay()
+                scheduleHideControls()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.counterclockwise")
+                    Text("重播")
+                }
+                .font(.headline)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 22).padding(.vertical, 12)
+                .background(Capsule().fill(Color.white.opacity(0.22)))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("重播")
+            .accessibilityHint("从头重新播放这个视频")
+
+            if let remaining = autoAdvanceCountdown.remainingSeconds {
+                VStack(spacing: 8) {
+                    Text("\(remaining) 秒后播放下一段")
+                        .font(.footnote)
+                        .foregroundStyle(.white)
+                    HStack(spacing: 10) {
+                        Button {
+                            playNextItem()
+                        } label: {
+                            Text("立即播放")
+                                .font(.caption.bold())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14).padding(.vertical, 7)
+                                .background(Capsule().fill(Color.accentColor))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("立即播放下一段")
+
+                        Button {
+                            cancelAutoAdvance()
+                            showToast("已取消自动连播")
+                        } label: {
+                            Text("取消")
+                                .font(.caption.bold())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14).padding(.vertical, 7)
+                                .background(Capsule().fill(Color.white.opacity(0.2)))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("取消自动连播")
+                    }
+                }
+            }
+        }
+        .padding(20)
+        .background(RoundedRectangle(cornerRadius: 14).fill(Color.black.opacity(0.8)))
+    }
+
+    /// 续播提示：「已从 mm:ss 继续」+「从头播放」（几秒后自动消失）
+    private func resumePromptPanel(_ resumeMs: Int64) -> some View {
+        VStack {
+            Spacer(minLength: 0)
+            HStack(spacing: 10) {
+                Text("已从 \(PlayerGestureMath.timeLabel(resumeMs)) 继续播放")
+                    .font(.footnote)
+                    .foregroundStyle(.white)
+                Button {
+                    model.restartFromBeginning()
+                    scheduleHideControls()
+                } label: {
+                    Text("从头播放")
+                        .font(.footnote.bold())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(Capsule().fill(Color.accentColor))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("从头播放")
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .background(Capsule().fill(Color.black.opacity(0.75)))
+            .padding(.bottom, 140)
+        }
+        .accessibilityElement(children: .contain)
     }
 
     private func seekPill(targetMs: Int64?, deltaSeconds: Int, compact: Bool) -> some View {
@@ -203,6 +486,26 @@ public struct PlayerView: View {
         .foregroundStyle(.white)
         .padding(.horizontal, 18).padding(.vertical, 10)
         .background(RoundedRectangle(cornerRadius: 12).fill(Color.black.opacity(0.55)))
+        // 1.3.0 无障碍：快进/快退反馈要有可读的标签和数值
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("快进快退提示")
+        .accessibilityValue(seekAccessibilityValue(deltaSeconds: deltaSeconds, targetMs: targetMs))
+    }
+
+    /// 快进反馈的无障碍数值
+    private func seekAccessibilityValue(deltaSeconds: Int, targetMs: Int64?) -> String {
+        var parts: [String] = []
+        if deltaSeconds == 0 {
+            parts.append("位置不变")
+        } else if deltaSeconds > 0 {
+            parts.append("前进 \(deltaSeconds) 秒")
+        } else {
+            parts.append("后退 \(-deltaSeconds) 秒")
+        }
+        if let targetMs {
+            parts.append("目标 " + PlayerGestureMath.timeLabel(targetMs))
+        }
+        return parts.joined(separator: "，")
     }
 
     private func indicatorOverlay(label: String, value: Double) -> some View {
@@ -251,6 +554,61 @@ public struct PlayerView: View {
                 .gesture(touchGesture(size: geo.size))
         }
         .ignoresSafeArea()
+        // 1.3.0 无障碍：画面本身对 VoiceOver 可读，并给出「显示控制栏」等动作（不改触摸行为）
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(videoAccessibilityLabel)
+        .accessibilityValue(videoAccessibilityValue)
+        .accessibilityHint("上下滑动可调整播放位置，双击显示控制栏")
+        .accessibilityAction(named: Text("显示控制栏")) {
+            revealControlsForAccessibility()
+        }
+        .accessibilityAction(named: Text("播放或暂停")) {
+            model.togglePlayPause()
+        }
+        .accessibilityAction(named: Text("快进十秒")) {
+            model.seekBy(PlayerGestureMath.doubleTapSeekSeconds)
+            model.setSeekFeedback(PlayerGestureMath.doubleTapSeekSeconds)
+            scheduleClearFeedback()
+        }
+        .accessibilityAction(named: Text("快退十秒")) {
+            model.seekBy(-PlayerGestureMath.doubleTapSeekSeconds)
+            model.setSeekFeedback(-PlayerGestureMath.doubleTapSeekSeconds)
+            scheduleClearFeedback()
+        }
+    }
+
+    /// 画面标签（VoiceOver）
+    private var videoAccessibilityLabel: String {
+        let name = title.isEmpty ? "视频" : title
+        return "视频画面：\(name)"
+    }
+
+    /// 画面数值：播放状态 + 位置 / 时长
+    private var videoAccessibilityValue: String {
+        var parts: [String] = []
+        if model.isBuffering {
+            parts.append("缓冲中")
+        } else if model.didFinishNaturally {
+            parts.append("播放结束")
+        } else if model.isPlaying {
+            parts.append("播放中")
+        } else {
+            parts.append("已暂停")
+        }
+        if model.durationMs > 0 {
+            parts.append(PlayerGestureMath.timeLabel(model.positionMs) + " / " + PlayerGestureMath.timeLabel(model.durationMs))
+        }
+        return parts.joined(separator: "，")
+    }
+
+    /// VoiceOver 的「显示控制栏」动作：显示控制栏并重置自动隐藏计时
+    private func revealControlsForAccessibility() {
+        guard !gesture.lock.isLocked else {
+            revealUnlockButton()
+            return
+        }
+        withAnimation(.easeInOut(duration: 0.2)) { showControls = true }
+        scheduleHideControls()
     }
 
     // MARK: - 控制栏
@@ -265,7 +623,13 @@ public struct PlayerView: View {
     }
 
     private var subtitleText: String {
-        [author, date].filter { !$0.isEmpty }.joined(separator: " · ")
+        var parts: [String] = []
+        if !author.isEmpty { parts.append(author) }
+        if !date.isEmpty { parts.append(date) }
+        if playlist.count > 1, playlist.indices.contains(playlistIndex) {
+            parts.append("第 \(playlistIndex + 1)/\(playlist.count) 段")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private var topBar: some View {
@@ -292,14 +656,191 @@ public struct PlayerView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
+            if let remaining = model.sleepRemainingSeconds {
+                // 1.3.0：睡眠定时剩余时间（顶栏显示）
+                HStack(spacing: 3) {
+                    Image(systemName: "moon.zzz.fill")
+                    Text(PlayerGestureMath.timeLabel(Int64(remaining) * 1000))
+                        .monospacedDigit()
+                }
+                .font(.caption2.bold())
+                .foregroundStyle(Color.yellow)
+                .padding(.horizontal, 6).padding(.vertical, 3)
+                .background(Capsule().fill(Color.black.opacity(0.45)))
+                .accessibilityLabel("睡眠定时剩余 \(remaining) 秒")
+            }
+
             saveButton
             pipButton
             rotateButton
+            moreMenu
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
         // 背景只画不拦触摸：点在标题空白处也能切换控制栏（按钮本身照常可点）
         .background(Color.black.opacity(0.45).allowsHitTesting(false))
+    }
+
+    /// 更多菜单：书签 / 睡眠定时 / 上一段下一段 / 自动连播 / 播放诊断
+    private var moreMenu: some View {
+        Menu {
+            Button {
+                let ok = model.addBookmark()
+                showToast(ok ? "已添加书签 \(PlayerGestureMath.timeLabel(model.positionMs))" : "无痕模式下不保存书签")
+                scheduleHideControls()
+            } label: {
+                Label("添加书签", systemImage: "bookmark")
+            }
+
+            Button {
+                showBookmarks = true
+            } label: {
+                Label("书签列表（\(model.bookmarks.count)）", systemImage: "list.bullet")
+            }
+
+            Divider()
+
+            Menu {
+                ForEach(PlayerSleepTimerState.optionsMinutes, id: \.self) { minutes in
+                    Button("\(minutes) 分钟") {
+                        if model.setSleepTimer(minutes: minutes) {
+                            showToast("睡眠定时：\(minutes) 分钟后暂停")
+                        }
+                        scheduleHideControls()
+                    }
+                }
+                if model.sleepRemainingSeconds != nil {
+                    Divider()
+                    Button(role: .destructive) {
+                        model.cancelSleepTimer()
+                        showToast("已取消睡眠定时")
+                    } label: {
+                        Label("关闭睡眠定时", systemImage: "moon.zzz")
+                    }
+                }
+            } label: {
+                Label("睡眠定时", systemImage: "moon.zzz")
+            }
+
+            if hasPlaylistNavigation {
+                Divider()
+                Button {
+                    playPreviousItem()
+                } label: {
+                    Label("上一个", systemImage: "backward.end.fill")
+                }
+                .disabled(previousIndex == nil)
+
+                Button {
+                    playNextItem()
+                } label: {
+                    Label("下一个", systemImage: "forward.end.fill")
+                }
+                .disabled(nextIndex == nil)
+
+                Button {
+                    autoAdvance.toggle()
+                    if !autoAdvance { cancelAutoAdvance() }
+                    showToast(autoAdvance ? "已开启自动连播" : "已关闭自动连播")
+                    scheduleHideControls()
+                } label: {
+                    Label(autoAdvance ? "自动连播：开" : "自动连播：关",
+                          systemImage: autoAdvance ? "checkmark.circle.fill" : "circle")
+                }
+            }
+
+            Divider()
+
+            Button {
+                showDiagnostics = true
+            } label: {
+                Label("播放诊断", systemImage: "waveform.path.ecg")
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.title3)
+                .foregroundStyle(.white)
+                .frame(width: 34, height: 34)
+        }
+        .accessibilityLabel("更多")
+    }
+
+    /// 书签列表：点击跳转、可删除（无痕模式只提示，不写）
+    private var bookmarksSheet: some View {
+        NavigationStack {
+            List {
+                if model.bookmarks.isEmpty {
+                    Text(model.isIncognitoMode ? "无痕模式下不保存书签" : "还没有书签，播放时可以在菜单里添加")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(model.bookmarks, id: \.self) { ms in
+                        HStack(spacing: 12) {
+                            Button {
+                                model.seekToBookmark(ms)
+                                showBookmarks = false
+                                showToast("跳到 \(PlayerGestureMath.timeLabel(ms))")
+                                scheduleHideControls()
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "bookmark.fill")
+                                        .foregroundStyle(Color.accentColor)
+                                    Text(PlayerGestureMath.timeLabel(ms))
+                                        .monospacedDigit()
+                                    Spacer(minLength: 0)
+                                    Text("跳转")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("跳到书签 \(PlayerGestureMath.timeLabel(ms))")
+
+                            Button(role: .destructive) {
+                                model.removeBookmark(ms)
+                                showToast("已删除书签")
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("删除书签 \(PlayerGestureMath.timeLabel(ms))")
+                        }
+                    }
+                    .onDelete { offsets in
+                        let targets = offsets.compactMap { model.bookmarks.indices.contains($0) ? model.bookmarks[$0] : nil }
+                        for ms in targets { model.removeBookmark(ms) }
+                    }
+                }
+            }
+            .navigationTitle("书签")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { showBookmarks = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    /// 播放诊断（仅本机展示，不上传）
+    private var diagnosticsSheet: some View {
+        NavigationStack {
+            List {
+                ForEach(Array(PlayerDiagnosticsRules.summaryLines(model.diagnostics).enumerated()), id: \.offset) { _, line in
+                    Text(line)
+                        .font(.footnote.monospacedDigit())
+                }
+            }
+            .navigationTitle("播放诊断")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { showDiagnostics = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 
     /// 收藏视频（LibraryStore 实时读写；无痕模式收藏也照常可用）
@@ -608,9 +1149,15 @@ public struct PlayerView: View {
             currentPositionMs: basePosition,
             durationMs: model.durationMs,
             currentBrightness: baseBrightness,
-            currentVolume: baseVolume
+            currentVolume: baseVolume,
+            secondsPerScreen: seekSecondsPerScreen
         )
         applyDragUpdate(update)
+    }
+
+    /// 快进灵敏度：整屏宽对应的秒数（1.3.0 三档 30 / 90 / 180，默认 90，来自设置）
+    private var seekSecondsPerScreen: Double {
+        PlayerSeekTierRules.seconds(forPerScreen: Double(settings.seekSecondsPerScreen))
     }
 
     private func handleTouchEnded(_ value: DragGesture.Value, size: CGSize) {
@@ -960,19 +1507,24 @@ public struct PlayerView: View {
     // MARK: - 生命周期
 
     private func handleScenePhaseChange(_ phase: ScenePhase) {
-        guard phase != .active else { return }
-        longPressTask?.cancel()
-        longPressTask = nil
-        model.setLongPress2x(false)
-        if tap.isTouching { cancelTouch() }
-        if gesture.drag.isDragging { cancelDrag() }
-        if pip.isActive {
-            // 用户主动进了小窗：视频还在小窗里播，保留声音，只落进度
-            model.persistNow()
-        } else {
-            // 进后台 / 被系统打断：停声 + 落进度
-            model.pauseForBackground()
+        let isActive = (phase == .active)
+        if !isActive {
+            longPressTask?.cancel()
+            longPressTask = nil
+            model.setLongPress2x(false)
+            if tap.isTouching { cancelTouch() }
+            if gesture.drag.isDragging { cancelDrag() }
+            cancelAutoAdvance()
         }
+        // P0 后台起播：进后台一律撤销起播意图并停声（小窗活跃时允许继续）；
+        // 回前台只恢复「允许播放」，**不**自动起播（必须用户自己点播放）。
+        model.handleScenePhaseChange(isActive: isActive, pipActive: pip.isActive)
+    }
+
+    /// 小窗状态变化：关闭 / 失败后重新检查停声（不残留声音）
+    private func handlePiPStateChange(_ active: Bool) {
+        model.handlePiPStateChange(isActive: active, isForeground: scenePhase == .active)
+        if !active { scheduleHideControls() }
     }
 
     private func cleanupOnDisappear() {
@@ -981,8 +1533,13 @@ public struct PlayerView: View {
         hideTask?.cancel()
         feedbackTask?.cancel()
         toastTask?.cancel()
+        autoAdvanceTask?.cancel()
         longPressTask = nil
         singleTapTask = nil
+        autoAdvanceTask = nil
+        autoAdvanceCountdown.cancel()
+        showBookmarks = false
+        showDiagnostics = false
         tap.cancelPendingSingleTap()
         tap.cancelTouch()
         ignoreTouchUntilRelease = false

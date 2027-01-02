@@ -300,4 +300,150 @@ public enum ReaderMath {
         }
         return translationX
     }
+
+    // MARK: - 长图阅读锚点（1.3.0）
+
+    /// 文本锚点长度（正文前 16 字）
+    public static let textAnchorLength: Int = 16
+    /// 图片锚点前缀
+    public static let imageAnchorPrefix: String = "img:"
+    /// 视频锚点前缀
+    public static let videoAnchorPrefix: String = "video:"
+
+    /// 折叠空白：把任意连续空白（含换行、制表、全角空格）压成一个半角空格，并去掉首尾空白。
+    public static func collapseWhitespace(_ raw: String) -> String {
+        var out = ""
+        out.reserveCapacity(raw.count)
+        var pendingSpace = false
+        for ch in raw {
+            if ch.isWhitespace {
+                pendingSpace = true
+                continue
+            }
+            if pendingSpace && !out.isEmpty { out.append(" ") }
+            pendingSpace = false
+            out.append(ch)
+        }
+        return out
+    }
+
+    /// 规范化媒体 URL（用于锚点比较）：
+    ///  - 去掉 `#fragment`（同一张图带不同锚点仍是同一张）
+    ///  - 折叠空白并去首尾空白
+    ///  - **不做百分号解码**，保留原有 `%XX`（避免"编码一次/解码一次"导致锚点对不上）
+    ///  - 保留查询串（同一路径不同 `?v=` 视为不同资源）
+    public static func normalizeAnchorURL(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let hash = s.firstIndex(of: "#") { s = String(s[..<hash]) }
+        s = collapseWhitespace(s)
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 媒体锚点：`img:<规范化 URL>` / `video:<规范化 URL>`；URL 为空返回空串（= 不记锚点）
+    public static func mediaAnchor(kind: String, url: String) -> String {
+        let normalized = normalizeAnchorURL(url)
+        guard !normalized.isEmpty else { return "" }
+        let prefix: String
+        switch kind.lowercased() {
+        case "img", "image", "photo": prefix = imageAnchorPrefix
+        case "video", "movie": prefix = videoAnchorPrefix
+        default: prefix = kind.lowercased() + ":"
+        }
+        return prefix + normalized
+    }
+
+    /// 文本锚点：折叠空白后取前 16 个字符；空文本返回空串
+    public static func textAnchor(_ text: String) -> String {
+        let collapsed = collapseWhitespace(text)
+        guard !collapsed.isEmpty else { return "" }
+        return String(collapsed.prefix(textAnchorLength))
+    }
+
+    /// 某个内容块的锚点（图片 / 视频 → 媒体锚点；段落 / 小标题 → 文本前 16 字）
+    public static func anchor(for block: ContentBlock) -> String {
+        switch block {
+        case .image(let url, _):
+            return mediaAnchor(kind: "img", url: url)
+        case .video(let url, _):
+            return mediaAnchor(kind: "video", url: url)
+        case .paragraph(let text):
+            return textAnchor(text)
+        case .heading(let text, _):
+            return textAnchor(text)
+        }
+    }
+
+    /// 第 `index` 块的锚点；越界返回空串
+    public static func anchor(forBlockAt index: Int, blocks: [ContentBlock]) -> String {
+        guard blocks.indices.contains(index) else { return "" }
+        return anchor(for: blocks[index])
+    }
+
+    /// 找锚点对应的块下标。
+    ///
+    /// 长图里同一张图 / 同一段文字可能重复出现（"重复取最近"）：
+    /// 有旧位置时取离旧位置最近的那一块（距离相同取更靠前的），没有旧位置时取第一块。
+    public static func blockIndex(matchingAnchor anchor: String,
+                                  blocks: [ContentBlock],
+                                  nearestTo hint: Int? = nil) -> Int? {
+        let target = anchor.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty, !blocks.isEmpty else { return nil }
+        var matches: [Int] = []
+        for (i, b) in blocks.enumerated() where ReaderMath.anchor(for: b) == target {
+            matches.append(i)
+        }
+        guard !matches.isEmpty else { return nil }
+        guard let hint, hint >= 0 else { return matches[0] }
+        var best = matches[0]
+        var bestDistance = abs(best - hint)
+        for m in matches.dropFirst() {
+            let d = abs(m - hint)
+            if d < bestDistance { best = m; bestDistance = d }
+        }
+        return best
+    }
+
+    /// 把块下标夹到合法范围（越界夹取，空内容返回 0）
+    public static func clampBlock(_ block: Int, blockCount: Int) -> Int {
+        guard blockCount > 0 else { return 0 }
+        return Swift.min(Swift.max(block, 0), blockCount - 1)
+    }
+
+    /// 把块内偏移夹到 -0.5...0.5（NaN / 无穷归零）
+    public static func clampAnchorOffset(_ offset: Double) -> Double {
+        guard offset.isFinite else { return 0 }
+        return Swift.min(Swift.max(offset, -0.5), 0.5)
+    }
+
+    /// 恢复阅读位置：**优先锚点**，失配时退回旧的 `index/offset` 并夹取。
+    ///
+    /// 返回 `nil` 表示"没有可恢复的位置"（锚点失配且没有旧位置）。
+    public static func restoreWithAnchor(position: ReadingPosition?,
+                                         anchor: String,
+                                         blocks: [ContentBlock]) -> ReadingAnchor? {
+        guard !blocks.isEmpty else { return nil }
+        let hint = position.map { $0.block }
+        let offset = clampAnchorOffset(position?.offset ?? 0)
+        if let idx = blockIndex(matchingAnchor: anchor, blocks: blocks, nearestTo: hint) {
+            return ReadingAnchor(block: idx, offset: offset)
+        }
+        guard let position else { return nil }
+        return ReadingAnchor(block: clampBlock(position.block, blockCount: blocks.count),
+                             offset: offset)
+    }
+
+    // MARK: - 阅读进度百分比（1.3.0）
+
+    /// 阅读进度百分比（0...100）：按"块序号 + 块内偏移"估算当前读到整篇的哪个位置。
+    ///
+    ///  - 第 0 块居中 → `0.5 / 块数`（短篇不会一进来就 100%）
+    ///  - 最后一块居中偏下 → 100%
+    ///  - 没有内容 → 0
+    public static func readingPercent(block: Int, offset: Double, blockCount: Int) -> Int {
+        guard blockCount > 0 else { return 0 }
+        let b = Double(clampBlock(block, blockCount: blockCount))
+        let fraction = (b + 0.5 + clampAnchorOffset(offset)) / Double(blockCount)
+        let clamped = Swift.min(Swift.max(fraction, 0), 1)
+        return Int((clamped * 100).rounded())
+    }
 }

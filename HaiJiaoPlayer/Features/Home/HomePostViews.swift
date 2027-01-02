@@ -125,7 +125,7 @@ struct PostCard: View {
                             HomeBadge(text: "已读", icon: "checkmark.circle.fill")
                         }
                         if !post.date.isEmpty {
-                            Text(post.shortDate)
+                            Text(HomeCatalog.shortDate(post.date))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -186,8 +186,15 @@ struct AuthorPostsView: View {
             let columns = HomeCatalog.columnCount(forWidth: Double(geo.size.width))
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
+                    if model.showsOfflineBanner {
+                        HomeOfflineBanner(fromCache: model.fromCache,
+                                          savedAtMs: model.snapshotSavedAtMs,
+                                          refreshing: model.loading) {
+                            Task { await model.load(settings.serverURL) }
+                        }
+                    }
                     authorHeader
-                    HomeSearchField(placeholder: "搜索 \(author) 的帖子", text: $query)
+                    HomeSearchField(placeholder: "搜索 \(author) 的帖子（空格分隔多个词）", text: $query)
                     HomeFilterBar(filter: $filter, showRead: !settings.incognito)
                     resultSection(columns: columns)
                 }
@@ -291,5 +298,155 @@ struct AuthorPostsView: View {
                 if toastText == text { toastText = nil }
             }
         }
+    }
+}
+
+// MARK: - 1.3.0：离线横幅 / 继续观看 / 继续阅读
+
+/// 让 `PlayProgress` 满足 Core 的「继续观看」协议（属性名与协议完全一致，空扩展即可）。
+extension PlayProgress: HomeContinueWatchingItem {}
+
+/// 离线横幅：所有 Tab / 搜索 / 作者页顶部显示，带「刷新」按钮。
+@MainActor
+struct HomeOfflineBanner: View {
+
+    /// 当前展示的是本机快照（而不是内存里上次拉到的数据）
+    let fromCache: Bool
+    /// 快照抓取时间（毫秒时间戳）
+    let savedAtMs: Int64?
+    let refreshing: Bool
+    let onRefresh: () -> Void
+
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "wifi.slash")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.orange)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(headline)
+                    .font(.caption.weight(.semibold))
+                Text(detail)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+            }
+            Spacer(minLength: 0)
+            Button(action: onRefresh) {
+                Text(refreshing ? "刷新中…" : "刷新")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(HomePalette.accent(scheme))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(HomePalette.accentSoft(scheme)))
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(refreshing)
+            .accessibilityLabel("重新加载首页")
+        }
+        .homeCard(scheme, radius: 14)
+    }
+
+    private var headline: String {
+        fromCache ? "离线：正在显示上次的缓存内容" : "离线：连不上服务器，显示的是已加载过的内容"
+    }
+
+    private var detail: String {
+        if fromCache, let savedAtMs {
+            return "缓存时间 " + HomeOfflineBanner.timeText(savedAtMs) + " · 点「刷新」重试"
+        }
+        return "点「刷新」重试；收藏和历史仍然可用"
+    }
+
+    /// 缓存时间显示（本地时区 `MM-dd HH:mm`）
+    static func timeText(_ ms: Int64) -> String {
+        let date = Date(timeIntervalSince1970: Double(ms) / 1000)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "MM-dd HH:mm"
+        return formatter.string(from: date)
+    }
+}
+
+/// 「继续观看」卡片的数据：把 `PlayProgress` + 目录元数据揉成展示需要的东西。
+struct ContinueWatchingModel: Hashable {
+    let url: String
+    let title: String
+    let author: String
+    let date: String
+    /// 0...100，nil 不显示进度条（不知道时长就不猜）
+    let percent: Int?
+    /// 「看到 mm:ss」
+    let trailing: String
+    /// 所属帖子标题（传给播放器显示用，可为空）
+    let postTitle: String
+    /// 所属帖子页地址（传给播放器记进度元数据用，可为空）
+    let postUrl: String
+}
+
+/// 首页顶部「继续观看 / 继续阅读」卡片（1.3.0）。
+@MainActor
+struct HomeContinueCard: View {
+
+    let icon: String
+    /// 小标题：「继续观看」/「继续阅读」
+    let kicker: String
+    let title: String
+    /// 副标题：作者 · 日期
+    let subtitle: String
+    let percent: Int?
+    /// 右侧短文案：「看到 12:34」/「继续阅读」
+    let trailing: String
+
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            ZStack {
+                Circle().fill(HomePalette.accentSoft(scheme))
+                Image(systemName: icon)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(HomePalette.accent(scheme))
+            }
+            .frame(width: 36, height: 36)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(kicker)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(HomePalette.accent(scheme))
+                    Spacer(minLength: 0)
+                    Text(trailing)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(HomePalette.accent(scheme))
+                        .lineLimit(1)
+                }
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                if let percent {
+                    ProgressView(value: Double(percent), total: 100)
+                        .tint(HomePalette.accent(scheme))
+                }
+                if !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Image(systemName: "chevron.right")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+        }
+        .homeCard(scheme, radius: 16)
+        .contentShape(Rectangle())
     }
 }

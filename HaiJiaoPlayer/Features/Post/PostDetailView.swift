@@ -80,6 +80,27 @@ public struct PostDetailView: View {
         return currentPost.title.isEmpty ? "帖子" : currentPost.title
     }
 
+    /// 阅读进度百分比（0...100，纯逻辑见 `ReaderMath.readingPercent`）
+    private var readingPercent: Int {
+        let count = model.content?.blocks.count ?? 0
+        return ReaderMath.readingPercent(block: visibleBlock, offset: visibleOffset, blockCount: count)
+    }
+
+    /// 底部中间的文案：有上下篇时显示"第几篇 + 进度"，否则只显示进度 / 回到顶部
+    private var centerCaption: String {
+        let percent = readingPercent
+        if let idx = sequenceIndex {
+            return "\(idx + 1) / \(sequence.count) · \(percent)%"
+        }
+        return percent > 0 ? Reader130Rules.progressText(percent: percent) : "回到顶部"
+    }
+
+    /// 详情图片的占位比例（宽 ÷ 高）：已知就用已知的，未知按 4:3 估算；无痕不读缓存
+    private func placeholderRatio(for url: String) -> Double {
+        guard !settings.incognito else { return ImageAspectRules.defaultRatio }
+        return ImageAspectRules.placeholderRatio(ImageAspectStore.shared.aspectRatio(for: url))
+    }
+
     // MARK: - Body
 
     public var body: some View {
@@ -134,6 +155,8 @@ public struct PostDetailView: View {
             }
             .onDisappear {
                 flushReadingPosition()
+                // 1.3.0：离开详情页时作废在途请求，避免旧响应写状态 / 记已读
+                model.cancelPending()
             }
             .sheet(isPresented: $showReaderSettings) {
                 ReaderSettingsSheet()
@@ -213,7 +236,7 @@ public struct PostDetailView: View {
                 VStack(spacing: 1) {
                     Image(systemName: "arrow.up.to.line")
                         .font(.footnote.weight(.semibold))
-                    Text(sequenceIndex.map { "\($0 + 1) / \(sequence.count)" } ?? "回到顶部")
+                    Text(centerCaption)
                         .font(.caption2.monospacedDigit())
                 }
                 .foregroundStyle(secondaryText)
@@ -223,6 +246,7 @@ public struct PostDetailView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("回到顶部")
+            .accessibilityValue("阅读进度 \(readingPercent)%")
 
             Spacer(minLength: 0)
 
@@ -245,9 +269,19 @@ public struct PostDetailView: View {
         .padding(.vertical, 6)
         .background(paper.background(for: colorScheme))
         .overlay(alignment: .top) {
-            Rectangle()
-                .fill(paper.separator(for: colorScheme))
-                .frame(height: 0.5)
+            // 1.3.0：顶部细线 = 分割线 + 阅读进度（宽度按 `ReaderMath.readingPercent` 缩放）
+            ZStack(alignment: .leading) {
+                Rectangle()
+                    .fill(paper.separator(for: colorScheme))
+                    .frame(height: 0.5)
+                Rectangle()
+                    .fill(Color.accentColor.opacity(0.9))
+                    .frame(height: 2)
+                    .scaleEffect(x: CGFloat(Reader130Rules.progressFraction(percent: readingPercent)),
+                                 anchor: .leading)
+            }
+            .frame(height: 2)
+            .accessibilityHidden(true)
         }
     }
 
@@ -411,7 +445,11 @@ public struct PostDetailView: View {
 
         case .image(let url, let alt):
             VStack(alignment: .leading, spacing: 6) {
-                RemoteImage(url: url, contentMode: .fit, onTap: {
+                // 1.3.0：按已知宽高比占位（未知 4:3 估算），长图列表不再先撑成固定高度再跳
+                RemoteImage(url: url,
+                            contentMode: .fit,
+                            aspectRatio: placeholderRatio(for: url),
+                            onTap: {
                     if let i = content.images.firstIndex(of: url) { viewerIndex = i }
                 })
                 .frame(maxWidth: .infinity)
@@ -428,10 +466,14 @@ public struct PostDetailView: View {
 
         case .video(let url, let title):
             NavigationLink {
+                // 1.3.0（组 C）：把同帖的视频列表当 playlist 交给播放器（菜单「上一段/下一段/自动连播」用）
                 PlayerView(url: url,
                            title: title.isEmpty ? displayTitle : title,
                            author: content.author.isEmpty ? currentPost.author : content.author,
-                           date: content.date.isEmpty ? currentPost.date : content.date)
+                           date: content.date.isEmpty ? currentPost.date : content.date,
+                           playlist: videoEntries(content).map { (url: $0.url, title: $0.label) },
+                           postTitle: content.title.isEmpty ? currentPost.title : content.title,
+                           postUrl: currentPost.safePostUrl)
             } label: {
                 HStack(spacing: 10) {
                     Image(systemName: "play.circle.fill")
@@ -536,11 +578,12 @@ public struct PostDetailView: View {
         let post = currentPost
         let block = visibleBlock
         let offset = visibleOffset
+        let blocks = content.blocks
         saveTask?.cancel()
         saveTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 650_000_000)
             if Task.isCancelled { return }
-            LibraryStore.shared.saveReadingPosition(post, position: ReadingPosition(block: block, offset: offset))
+            persistPosition(post: post, block: block, offset: offset, blocks: blocks)
         }
     }
 
@@ -551,15 +594,26 @@ public struct PostDetailView: View {
         guard positionReady,
               let content = model.content,
               content.blocks.indices.contains(visibleBlock) else { return }
-        LibraryStore.shared.saveReadingPosition(currentPost,
-                                                position: ReadingPosition(block: visibleBlock,
-                                                                          offset: visibleOffset))
+        persistPosition(post: currentPost, block: visibleBlock, offset: visibleOffset, blocks: content.blocks)
+    }
+
+    /// 同时写"块下标 + 偏移"和**锚点**（长图里同一张图 / 同一段文字可能重复出现，锚点更稳）。
+    /// 无痕模式下 `LibraryStore` 自己会跳过写入。
+    private func persistPosition(post: Post, block: Int, offset: Double, blocks: [ContentBlock]) {
+        LibraryStore.shared.saveReadingPosition(post, position: ReadingPosition(block: block, offset: offset))
+        let anchor = ReaderMath.anchor(forBlockAt: block, blocks: blocks)
+        LibraryStore.shared.saveAnchor(post, anchor: anchor)
     }
 
     // MARK: - 加载 / 位置还原
 
     /// 加载当前篇（已加载过会直接复用内存内容，不重复请求），成功后 markRead，
     /// 首次进入 / 切篇时把滚动位置还原到保存的块。
+    ///
+    /// 1.3.0（P0 快速切篇）：
+    ///  - 用 `model.loadTracked` 拿结果；`.stale`（旧响应）直接返回，不 markRead、不改状态；
+    ///  - `markRead` 只在"当前正是这一篇 + 本次真的加载成功 + 令牌匹配"时调用；
+    ///  - 恢复位置优先用**锚点**（长图重复图 / 重复段落取最近），失配退回 index/offset 夹取。
     private func loadAndRestore(proxy: ScrollViewProxy, force: Bool = false) async {
         let key = currentPost.safePostUrl
         let switched = activeKey != key
@@ -573,9 +627,20 @@ public struct PostDetailView: View {
             proxy.scrollTo(ReaderAnchor.top, anchor: .top)
         }
 
-        let fetched = await model.load(post: currentPost, baseUrl: settings.serverURL, force: force)
-        if fetched, model.content != nil {
-            LibraryStore.shared.markRead(currentPost)
+        let post = currentPost
+        let outcome = await model.loadTracked(post: post,
+                                              baseUrl: settings.serverURL,
+                                              force: force,
+                                              incognito: settings.incognito)
+
+        // 期间切了篇：这次结果不属于当前页，什么都不做（不 markRead、不滚动）
+        guard currentPost.safePostUrl == key else { return }
+        guard outcome != .stale else { return }
+
+        if PostDetailLoadGate.shouldMarkRead(outcome: outcome,
+                                             loadedKey: model.loadedUrl,
+                                             requestedKey: key) {
+            LibraryStore.shared.markRead(post)
         }
 
         guard let content = model.content, !content.blocks.isEmpty else {
@@ -590,15 +655,18 @@ public struct PostDetailView: View {
         await Task.yield()
         try? await Task.sleep(nanoseconds: 120_000_000)
         if Task.isCancelled { return }
+        guard currentPost.safePostUrl == key else { return }
 
-        if let saved = LibraryStore.shared.readingPosition(for: currentPost),
-           ReaderMath.shouldRestoreReadingPosition(block: saved.block,
-                                                   offset: saved.offset,
+        let saved = LibraryStore.shared.readingPosition(for: post)
+        let anchor = LibraryStore.shared.readAnchor(for: post)
+        if let restored = ReaderMath.restoreWithAnchor(position: saved, anchor: anchor, blocks: content.blocks),
+           ReaderMath.shouldRestoreReadingPosition(block: restored.block,
+                                                   offset: restored.offset,
                                                    blockCount: content.blocks.count) {
             restoreGuardUntil = Date().addingTimeInterval(0.4)
-            visibleBlock = saved.block
-            visibleOffset = saved.offset
-            proxy.scrollTo(saved.block, anchor: .center)
+            visibleBlock = restored.block
+            visibleOffset = restored.offset
+            proxy.scrollTo(restored.block, anchor: .center)
         }
         positionReady = true
     }
@@ -610,6 +678,8 @@ public struct PostDetailView: View {
               let next = ReaderMath.pagerStep(index: idx, delta: delta, count: sequence.count) else { return }
         flushReadingPosition()
         viewerIndex = nil
+        // 1.3.0：切篇时作废在途请求（旧响应回来也不会覆盖新篇）
+        model.cancelPending()
         activeKey = ""              // 下一次 `.task` 会当成"切篇"处理：重置状态 + 回到顶部
         positionReady = false
         currentPost = sequence[next]
@@ -649,6 +719,14 @@ struct ImageViewerItem: Identifiable {
 ///
 /// 保留原有 `load(post:baseUrl:)` 入口（新增的 `force` 默认 false，
 /// 返回值标明这次是否真的发了请求，`@discardableResult` 所以老调用写法照样编译）。
+///
+/// 1.3.0（P0 快速切篇）：
+///  - 每次加载都向 `PostDetailLoadGate` 取一个新令牌；响应回来时只有
+///    **令牌仍是最新**且 **帖子键仍是当前这一篇** 才写 `content / error / loading`；
+///  - 底层请求走 `APIClient.fetchPostContentCancellable`（取消会真的 `dataTask.cancel()`），
+///    切篇时旧任务被 `.task(id:)` 取消 → 旧响应既不写内容也不写错误；
+///  - `markRead` 由视图用 `PostDetailLoadGate.shouldMarkRead(...)` 判断，
+///    只有"本次真的加载成功 + 当前正是这一篇"才记"已读"。
 @MainActor
 public final class PostDetailViewModel: ObservableObject {
 
@@ -658,7 +736,11 @@ public final class PostDetailViewModel: ObservableObject {
     /// 当前 `content` 属于哪个帖子页（用来判断"重复进入"）
     @Published public private(set) var loadedUrl: String = ""
 
-    private let api = APIClient()
+    /// 请求身份闸门（纯逻辑，见 `Core/Reader130Rules.swift`）
+    private var gate = PostDetailLoadGate()
+
+    /// 当前令牌（诊断 / 测试用）
+    public var activeToken: Int { gate.token }
 
     /// 加载帖子内容。
     ///
@@ -667,39 +749,85 @@ public final class PostDetailViewModel: ObservableObject {
     /// - `force = true`：手动重试，忽略已加载内容
     /// - 返回 `true` 表示这次真的请求成功
     @discardableResult
-    public func load(post: Post, baseUrl: String, force: Bool = false) async -> Bool {
+    public func load(post: Post, baseUrl: String, force: Bool = false, incognito: Bool = false) async -> Bool {
+        await loadTracked(post: post, baseUrl: baseUrl, force: force, incognito: incognito) == .loaded
+    }
+
+    /// 同 `load(...)`，但返回完整结果（成功 / 复用 / 失败 / 过期响应）。
+    ///
+    /// `.stale` 表示这次响应已经被更新的请求取代（或自己被取消）——**没有写任何状态**。
+    @discardableResult
+    public func loadTracked(post: Post,
+                            baseUrl: String,
+                            force: Bool = false,
+                            incognito: Bool = false) async -> PostDetailLoadOutcome {
         let postUrl = post.safePostUrl
         guard !postUrl.isEmpty else {
+            gate.invalidate()
             content = nil
             errorMessage = "这条帖子没有页面地址"
             loading = false
-            return false
+            return .failed
         }
 
-        // 已经加载过同一篇：复用
-        if !force, loadedUrl == postUrl, content != nil {
+        // 已经加载过同一篇：复用（不重复请求）
+        if PostDetailLoadGate.canReuse(loadedKey: loadedUrl,
+                                       requestedKey: postUrl,
+                                       hasContent: content != nil,
+                                       force: force) {
             errorMessage = nil
             loading = false
-            return false
+            return .reused
         }
 
+        // 取新令牌：之前所有在途请求从这一刻起都算过期
+        let token = gate.begin(key: postUrl)
+
         // 换帖子 / 手动重试：先清掉旧内容，避免上一篇的内容串到这一篇
-        if force || loadedUrl != postUrl {
+        if PostDetailLoadGate.shouldClear(loadedKey: loadedUrl, requestedKey: postUrl, force: force) {
             content = nil
             errorMessage = nil
         }
         loadedUrl = postUrl
         loading = true
         errorMessage = nil
-        defer { loading = false }
 
-        if let c = await api.fetchPostContent(postUrl: postUrl) {
+        let client = APIClient(incognito: incognito)
+        var fetched: PostContent?
+        var cancelled = false
+        do {
+            fetched = try await client.fetchPostContentCancellable(postUrl: postUrl)
+        } catch is CancellationError {
+            cancelled = true
+        } catch {
+            fetched = nil
+        }
+
+        // 过期响应：切了篇 / 又发起了新请求 → **content / error / loading 都不动**
+        guard gate.accepts(token: token, key: postUrl), loadedUrl == postUrl else {
+            return .stale
+        }
+
+        loading = false
+
+        if let c = fetched {
             content = c
             errorMessage = nil
-            return true
-        } else {
-            errorMessage = content == nil ? "帖子内容加载失败" : "刷新失败，下面显示的是之前加载的内容"
-            return false
+            return .loaded
         }
+
+        if cancelled || Task.isCancelled {
+            // 当前这篇自己被取消（离开页面 / 切篇）：不改内容，交给下一次加载
+            return .stale
+        }
+
+        errorMessage = content == nil ? "帖子内容加载失败" : "刷新失败，下面显示的是之前加载的内容"
+        return .failed
+    }
+
+    /// 作废所有在途请求（切篇 / 退出详情页时调用）
+    public func cancelPending() {
+        gate.invalidate()
+        loading = false
     }
 }

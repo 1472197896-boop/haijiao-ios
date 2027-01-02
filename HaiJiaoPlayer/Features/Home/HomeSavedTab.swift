@@ -39,6 +39,13 @@ struct HomeSavedTab: View {
             let columns = HomeCatalog.columnCount(forWidth: Double(geo.size.width))
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
+                    if model.showsOfflineBanner {
+                        HomeOfflineBanner(fromCache: model.fromCache,
+                                          savedAtMs: model.snapshotSavedAtMs,
+                                          refreshing: model.loading) {
+                            Task { await model.load(settings.serverURL) }
+                        }
+                    }
                     Picker("分类", selection: $segment) {
                         ForEach(SavedSegment.allCases) { item in
                             Text(item.label).tag(item)
@@ -67,6 +74,10 @@ struct HomeSavedTab: View {
         .navigationBarTitleDisplayMode(.inline)
         .fullScreenCover(item: $viewer) { target in
             ImageViewerView(images: target.images, startIndex: target.index, title: target.title)
+                // 1.3.0：全屏图片查看器也要有后台遮罩（根视图的 overlay 盖不到 fullScreenCover）；
+                // 组 D 若在 `ImageViewerView` 内部也加了 `PrivacyShieldOverlay`，这里多一层也无害。
+                .environmentObject(settings)
+                .overlay { PrivacyShieldOverlay() }
         }
     }
 
@@ -165,7 +176,13 @@ struct HomeSavedTab: View {
                         NavigationLink(value: HomeRoute.player(url: item.url,
                                                                title: title,
                                                                author: post?.author ?? "",
-                                                               date: post?.date ?? "")) {
+                                                               date: post?.date ?? "",
+                                                               playlist: [],
+                                                               postTitle: HomeCatalog.parentTitle(for: item.url,
+                                                                                                  in: model.posts,
+                                                                                                  videos: model.videos,
+                                                                                                  daily: model.dailyPost),
+                                                               postUrl: post?.postUrl ?? "")) {
                             HStack(spacing: 10) {
                                 SavedMediaThumb(url: item.url, isVideo: true, side: 52)
                                 VStack(alignment: .leading, spacing: 3) {

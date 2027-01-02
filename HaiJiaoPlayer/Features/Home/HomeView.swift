@@ -27,10 +27,26 @@ enum HomeTab: Int, Hashable, CaseIterable {
 enum HomeRoute: Hashable {
     /// 帖子详情 + 上一篇/下一篇顺序
     case post(Post, [Post])
-    /// 播放页
-    case player(url: String, title: String, author: String, date: String)
+    /// 播放页（1.3.0：带同帖 playlist、帖子标题与帖子页地址，供播放器
+    /// 「上一段/下一段/自动连播」与进度元数据用）
+    case player(url: String, title: String, author: String, date: String,
+                playlist: [PlayerVideo], postTitle: String, postUrl: String)
     /// 作者帖子页
     case author(String)
+}
+
+/// 统一的播放页入口。
+///
+/// 组 B 的 `PlayerView.init(url:title:author:date:playlist:postTitle:postUrl:)`：
+/// `playlist` 元素是 `(url: String, title: String)`，默认空；这里把路由里的
+/// `[PlayerVideo]` 映射成元组。首页所有播放入口都走这一个函数，签名变化只改这一处。
+@MainActor
+func homePlayer(url: String, title: String, author: String, date: String,
+                playlist: [PlayerVideo] = [], postTitle: String = "",
+                postUrl: String = "") -> some View {
+    PlayerView(url: url, title: title, author: author, date: date,
+               playlist: playlist.map { (url: $0.url, title: $0.title) },
+               postTitle: postTitle, postUrl: postUrl)
 }
 
 /// 首页：首页 / 收藏 / 历史 三个主区。
@@ -68,8 +84,9 @@ public struct HomeView: View {
             switch route {
             case .post(let post, let sequence):
                 PostDetailView(post: post, sequence: sequence)
-            case .player(let url, let title, let author, let date):
-                PlayerView(url: url, title: title, author: author, date: date)
+            case .player(let url, let title, let author, let date, let playlist, let postTitle, let postUrl):
+                homePlayer(url: url, title: title, author: author, date: date,
+                           playlist: playlist, postTitle: postTitle, postUrl: postUrl)
             case .author(let name):
                 AuthorPostsView(author: name, model: model)
             }
@@ -93,6 +110,8 @@ public struct HomeView: View {
             }
         }
         .onChange(of: settings.serverURL) { _, newValue in
+            // 换服务器后「随便看」的去重记忆作废（旧服务器的 key 没有意义）
+            model.resetRandomMemory()
             Task { await model.load(newValue) }
         }
     }

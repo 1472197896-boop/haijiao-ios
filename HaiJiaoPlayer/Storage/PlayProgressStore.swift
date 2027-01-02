@@ -8,30 +8,118 @@ import SwiftUI
 ///  - 零依赖、零 schema 迁移、十几行代码；
 ///  - 数据量极小（几百条），JSON 足够；
 ///  - 键是视频 URL，直接用字典存，不用建表。
+///
+/// 1.3.0 起新增的可选字段（全部带默认值 + `decodeIfPresent`，**旧 JSON 照常能读**）：
+///  - `maxPositionMs`：历史最大播放位置（只升不降，用于「看到 mm:ss」）
+///  - `finishedNaturally`：是否**自然播完**（不再用 95% 阈值直接判定）
+///  - `postUrl` / `postTitle` / `author` / `date`：来源帖子元数据（首页「继续观看」展示）
+///  - `videoIndex` / `videoTotal`：同帖多视频时的序号（0-based）与总数
 public struct PlayProgress: Codable, Hashable {
     /// 视频直链（主键）
     public var url: String
     /// 已播放到（毫秒）
     public var positionMs: Int64
-    /// 视频总时长（毫秒），用来算 95% 阈值
+    /// 视频总时长（毫秒）
     public var durationMs: Int64
     /// 最后播放时间戳（毫秒）
     public var updatedAt: Int64
+    /// 历史最大播放位置（毫秒，只升不降）
+    public var maxPositionMs: Int64
+    /// 是否自然播完（1.3.0：`finished` 只看这个字段）
+    public var finishedNaturally: Bool
+    /// 来源帖子页地址
+    public var postUrl: String
+    /// 来源帖子标题
+    public var postTitle: String
+    /// 作者
+    public var author: String
+    /// 日期（YYYY-MM-DD）
+    public var date: String
+    /// 同帖多视频：第几个（0-based，未知为 0）
+    public var videoIndex: Int
+    /// 同帖多视频：一共几个（未知为 0）
+    public var videoTotal: Int
 
-    public init(url: String, positionMs: Int64, durationMs: Int64, updatedAt: Int64 = 0) {
+    /// 兼容旧 3 参调用：新字段全部有默认值。
+    ///
+    /// - `maxPositionMs` 传 0 / 不传时按 `positionMs` 记（`maxPositionMs` 永远不会小于 `positionMs`）；
+    /// - `finishedNaturally` 默认 false。
+    public init(url: String,
+                positionMs: Int64,
+                durationMs: Int64,
+                updatedAt: Int64 = 0,
+                maxPositionMs: Int64 = 0,
+                finishedNaturally: Bool = false,
+                postUrl: String = "",
+                postTitle: String = "",
+                author: String = "",
+                date: String = "",
+                videoIndex: Int = 0,
+                videoTotal: Int = 0) {
         self.url = url
         self.positionMs = positionMs
         self.durationMs = durationMs
         self.updatedAt = updatedAt
+        self.maxPositionMs = PlayProgressRules.mergedMaxPosition(old: maxPositionMs, new: positionMs)
+        self.finishedNaturally = finishedNaturally
+        self.postUrl = postUrl
+        self.postTitle = postTitle
+        self.author = author
+        self.date = date
+        self.videoIndex = max(videoIndex, 0)
+        self.videoTotal = max(videoTotal, 0)
     }
 
-    /// 看过 95% 就算看完，下次从头播
-    public var finished: Bool {
-        durationMs > 0 && positionMs >= Int64(Double(durationMs) * 0.95)
+    private enum CodingKeys: String, CodingKey {
+        case url, positionMs, durationMs, updatedAt
+        case maxPositionMs, finishedNaturally
+        case postUrl, postTitle, author, date
+        case videoIndex, videoTotal
     }
+
+    /// 旧 JSON 兼容解码：
+    ///  - 缺 `maxPositionMs` → 用 `positionMs`；
+    ///  - 缺 `finishedNaturally` → 按 1.1.x 旧语义推断（`durationMs > 0 && positionMs >= 95%`）；
+    ///  - 其余新字段缺失 → 默认值（空串 / 0）。
+    public init(from decoder: Decoder) throws {
+        let f = try decoder.container(keyedBy: CodingKeys.self)
+        let url = try f.decodeIfPresent(String.self, forKey: .url) ?? ""
+        let positionMs = try f.decodeIfPresent(Int64.self, forKey: .positionMs) ?? 0
+        let durationMs = try f.decodeIfPresent(Int64.self, forKey: .durationMs) ?? 0
+        let updatedAt = try f.decodeIfPresent(Int64.self, forKey: .updatedAt) ?? 0
+        let storedMax = try f.decodeIfPresent(Int64.self, forKey: .maxPositionMs)
+        let finished = try f.decodeIfPresent(Bool.self, forKey: .finishedNaturally)
+
+        self.url = url
+        self.positionMs = positionMs
+        self.durationMs = durationMs
+        self.updatedAt = updatedAt
+        self.maxPositionMs = PlayProgressRules.mergedMaxPosition(old: storedMax ?? positionMs, new: positionMs)
+        self.finishedNaturally = finished
+            ?? PlayProgressRules.inferredFinishedNaturally(positionMs: positionMs, durationMs: durationMs)
+        self.postUrl = try f.decodeIfPresent(String.self, forKey: .postUrl) ?? ""
+        self.postTitle = try f.decodeIfPresent(String.self, forKey: .postTitle) ?? ""
+        self.author = try f.decodeIfPresent(String.self, forKey: .author) ?? ""
+        self.date = try f.decodeIfPresent(String.self, forKey: .date) ?? ""
+        self.videoIndex = max(try f.decodeIfPresent(Int.self, forKey: .videoIndex) ?? 0, 0)
+        self.videoTotal = max(try f.decodeIfPresent(Int.self, forKey: .videoTotal) ?? 0, 0)
+    }
+
+    /// 是否看完（1.3.0 起只看 `finishedNaturally`，不再用 95% 阈值）
+    public var finished: Bool { finishedNaturally }
 
     /// 应该恢复的进度（看完则为 0）
     public var resumePosition: Int64 { finished ? 0 : positionMs }
+
+    /// 观看百分比（0...100）；时长未知返回 nil
+    public var watchedPercent: Int? {
+        PlayProgressRules.watchedPercent(positionMs: positionMs, durationMs: durationMs)
+    }
+
+    /// 最大进度百分比（0...100）；时长未知返回 nil
+    public var maxWatchedPercent: Int? {
+        PlayProgressRules.watchedPercent(positionMs: maxPositionMs, durationMs: durationMs)
+    }
 }
 
 /// 进度存储器（UserDefaults + JSON）。
@@ -50,13 +138,21 @@ public final class PlayProgressStore: ObservableObject {
     @Published public private(set) var revision: Int = 0
 
     private let defaults: UserDefaults
+    /// 无痕判断（默认实时读 `AppSettings.shared.incognito`，测试可注入）。
+    /// 无痕时**不写**任何进度（读取侧仍由 `PlayerViewModel` / 首页自己判断，双重保险）。
+    private let incognitoProvider: @MainActor () -> Bool
     private let key = "haijiao.play_progress.v1"
     private var cache: [String: PlayProgress] = [:]
 
-    public init(defaults: UserDefaults = .standard) {
+    public init(defaults: UserDefaults = .standard,
+                incognitoProvider: (@MainActor () -> Bool)? = nil) {
         self.defaults = defaults
+        self.incognitoProvider = incognitoProvider ?? { AppSettings.shared.incognito }
         self.cache = load()
     }
+
+    /// 当前是否无痕（实时读设置，不缓存）
+    public var isIncognito: Bool { incognitoProvider() }
 
     private func load() -> [String: PlayProgress] {
         guard let data = defaults.data(forKey: key) else { return [:] }
@@ -82,10 +178,50 @@ public final class PlayProgressStore: ObservableObject {
         cache[url]?.resumePosition ?? 0
     }
 
-    public func save(url: String, positionMs: Int64, durationMs: Int64) {
+    /// 保存进度。
+    ///
+    /// 1.3.0 起参数扩展为：
+    /// `save(url:positionMs:durationMs:maxPositionMs:finishedNaturally:postUrl:postTitle:author:date:videoIndex:videoTotal:)`
+    ///
+    /// 兼容细节（保证旧调用 / 组 B 的增量写入都不会丢信息）：
+    ///  - `maxPositionMs` 传 `nil`（或 0）→ 取 `max(旧值, positionMs)`，**只升不降**；
+    ///  - `finishedNaturally` 传 `nil` → 保留旧值（新记录默认 false）；
+    ///  - `postUrl` / `postTitle` / `author` / `date` 传空串 → 保留旧值；
+    ///  - `videoIndex` / `videoTotal` 传 0 → 保留旧值；
+    ///  - 无痕模式（`incognito`）不写任何数据。
+    public func save(url: String,
+                     positionMs: Int64,
+                     durationMs: Int64,
+                     maxPositionMs: Int64? = nil,
+                     finishedNaturally: Bool? = nil,
+                     postUrl: String = "",
+                     postTitle: String = "",
+                     author: String = "",
+                     date: String = "",
+                     videoIndex: Int = 0,
+                     videoTotal: Int = 0) {
         guard !url.isEmpty, durationMs > 0, positionMs > 0 else { return }
-        cache[url] = PlayProgress(url: url, positionMs: positionMs, durationMs: durationMs,
-                                  updatedAt: Int64(Date().timeIntervalSince1970 * 1000))
+        if isIncognito { return }
+
+        let old = cache[url]
+        let newMax = PlayProgressRules.mergedMaxPosition(old: old?.maxPositionMs ?? 0,
+                                                         new: max(maxPositionMs ?? 0, positionMs))
+        let finished = finishedNaturally ?? (old?.finishedNaturally ?? false)
+        let updated = PlayProgress(
+            url: url,
+            positionMs: positionMs,
+            durationMs: durationMs,
+            updatedAt: Int64(Date().timeIntervalSince1970 * 1000),
+            maxPositionMs: newMax,
+            finishedNaturally: finished,
+            postUrl: postUrl.isEmpty ? (old?.postUrl ?? "") : postUrl,
+            postTitle: postTitle.isEmpty ? (old?.postTitle ?? "") : postTitle,
+            author: author.isEmpty ? (old?.author ?? "") : author,
+            date: date.isEmpty ? (old?.date ?? "") : date,
+            videoIndex: videoIndex > 0 ? videoIndex : (old?.videoIndex ?? 0),
+            videoTotal: videoTotal > 0 ? videoTotal : (old?.videoTotal ?? 0)
+        )
+        cache[url] = updated
         persist()
         touch()
     }
@@ -95,10 +231,29 @@ public final class PlayProgressStore: ObservableObject {
     /// 观看历史里长按删除一条视频记录时调用（`LibraryStore.deleteVideoRecord`），
     /// 只影响这一条，不会动其它视频。
     public func clear(url: String) {
-        guard !url.isEmpty else { return }
-        guard cache.removeValue(forKey: url) != nil else { return }
+        let key = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        var removed = cache.removeValue(forKey: key) != nil
+        if key != url, cache.removeValue(forKey: url) != nil { removed = true }
+        guard removed else { return }
         persist()
         touch()
+    }
+
+    /// 批量删除（首页历史多选删除用）。返回**实际删掉的条数**。
+    @discardableResult
+    public func clear(urls: [String]) -> Int {
+        var removed = 0
+        for raw in urls {
+            let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { continue }
+            if cache.removeValue(forKey: key) != nil { removed += 1 }
+            if key != raw, cache.removeValue(forKey: raw) != nil { removed += 1 }
+        }
+        guard removed > 0 else { return 0 }
+        persist()
+        touch()
+        return removed
     }
 
     public func clearAll() {
@@ -111,7 +266,7 @@ public final class PlayProgressStore: ObservableObject {
 
     /// 最近播放（按时间倒序）
     public func recent(limit: Int = 50) -> [PlayProgress] {
-        Array(cache.values.sorted { $0.updatedAt > $1.updatedAt }.prefix(limit))
+        Array(cache.values.sorted { $0.updatedAt > $1.updatedAt }.prefix(max(limit, 0)))
     }
 }
 
@@ -122,11 +277,20 @@ public final class PlayProgressStore: ObservableObject {
 ///  - 播放：长按临时倍速 `holdSpeed`、自动旋转 `autoRotate`
 ///  - 阅读：字号 `readerSize`、行距 `readerSpacing`、纸张 `readerPaper`
 ///
+/// 1.3.0 起新增：
+///  - `allowPublicHttp`：允许非内网明文 http 服务器地址（默认 false）
+///  - `seekSecondsPerScreen`：全屏手势快进灵敏度（30 / 90 / 180 秒，默认 90）
+///
 /// 全部走 UserDefaults，`didSet` 写、`init` 读；越界值会被自动夹回合法范围。
 @MainActor
 public final class AppSettings: ObservableObject {
 
     public static let shared = AppSettings()
+
+    /// 快进灵敏度的三个合法档位（秒）
+    public static let seekOptions: [Int] = [30, 90, 180]
+    /// 快进灵敏度默认值（秒）
+    public static let defaultSeekSeconds = 90
 
     private let defaults: UserDefaults
 
@@ -155,6 +319,16 @@ public final class AppSettings: ObservableObject {
         didSet { defaults.set(protectScreen, forKey: Keys.protectScreen) }
     }
 
+    // MARK: - 网络（1.3.0）
+
+    /// 允许非内网明文 http 服务器地址（默认 false）。
+    ///
+    /// 关闭时：`http://` 只允许内网 / 本机主机（见 `LanHostPolicy`），`https://` 一律允许。
+    /// 打开时：公网 `http://` 也放行（`APIClient.normalizeServerURLStrict` / `urlError` 用）。
+    @Published public var allowPublicHttp: Bool {
+        didSet { defaults.set(allowPublicHttp, forKey: Keys.allowPublicHttp) }
+    }
+
     // MARK: - 播放
 
     /// 长按屏幕时的临时倍速（1...4，默认 2.0）
@@ -169,6 +343,15 @@ public final class AppSettings: ObservableObject {
     /// 自动旋转：true 时播放器不主动锁方向
     @Published public var autoRotate: Bool {
         didSet { defaults.set(autoRotate, forKey: Keys.autoRotate) }
+    }
+
+    /// 全屏手势快进灵敏度：划满一屏跳多少秒（只允许 30 / 90 / 180，默认 90）
+    @Published public var seekSecondsPerScreen: Int {
+        didSet {
+            let clamped = AppSettings.clampSeekSeconds(seekSecondsPerScreen)
+            if clamped != seekSecondsPerScreen { seekSecondsPerScreen = clamped }
+            defaults.set(seekSecondsPerScreen, forKey: Keys.seekSeconds)
+        }
     }
 
     // MARK: - 阅读
@@ -205,8 +388,10 @@ public final class AppSettings: ObservableObject {
         static let speed = "haijiao.play_speed"
         static let incognito = "haijiao.incognito"
         static let protectScreen = "haijiao.protect_screen"
+        static let allowPublicHttp = "haijiao.allow_public_http"
         static let holdSpeed = "haijiao.hold_speed"
         static let autoRotate = "haijiao.auto_rotate"
+        static let seekSeconds = "haijiao.seek_seconds_per_screen"
         static let readerSize = "haijiao.reader_size"
         static let readerSpacing = "haijiao.reader_spacing"
         static let readerPaper = "haijiao.reader_paper"
@@ -221,10 +406,13 @@ public final class AppSettings: ObservableObject {
 
         self.incognito = defaults.object(forKey: Keys.incognito) as? Bool ?? false
         self.protectScreen = defaults.object(forKey: Keys.protectScreen) as? Bool ?? false
+        self.allowPublicHttp = defaults.object(forKey: Keys.allowPublicHttp) as? Bool ?? false
 
         let held = defaults.object(forKey: Keys.holdSpeed) as? Double
         self.holdSpeed = AppSettings.clampDouble(held ?? 2.0, min: 1, max: 4, fallback: 2.0)
         self.autoRotate = defaults.object(forKey: Keys.autoRotate) as? Bool ?? false
+        let seek = defaults.object(forKey: Keys.seekSeconds) as? Int
+        self.seekSecondsPerScreen = AppSettings.clampSeekSeconds(seek ?? AppSettings.defaultSeekSeconds)
 
         let size = defaults.object(forKey: Keys.readerSize) as? Double
         self.readerSize = AppSettings.clampDouble(size ?? 17, min: 13, max: 26, fallback: 17)
@@ -240,8 +428,26 @@ public final class AppSettings: ObservableObject {
         return Swift.min(Swift.max(value, lower), upper)
     }
 
+    /// 快进灵敏度只允许 30 / 90 / 180，其它值一律回落 90
+    public static func clampSeekSeconds(_ value: Int) -> Int {
+        seekOptions.contains(value) ? value : defaultSeekSeconds
+    }
+
     /// 保存服务器地址（自动补协议和尾部斜杠）
     public func setServerURL(_ raw: String) {
         serverURL = APIClient.normalizeServerURL(raw)
+    }
+
+    /// 严格校验后保存服务器地址。
+    ///
+    /// - Returns: 校验通过并保存返回 `true`；校验失败**不改动**当前配置，返回 `false`
+    ///   （错误文案用 `APIClient.urlError(_:allowPublicHttp:)` 取）。
+    @discardableResult
+    public func setServerURLStrict(_ raw: String) -> Bool {
+        guard let normalized = APIClient.normalizeServerURLStrict(raw, allowPublicHttp: allowPublicHttp) else {
+            return false
+        }
+        serverURL = normalized
+        return true
     }
 }

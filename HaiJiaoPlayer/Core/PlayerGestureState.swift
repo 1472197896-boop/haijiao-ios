@@ -36,8 +36,15 @@ public enum PlayerTapZone: Equatable, Sendable {
 
 public enum PlayerGestureMath {
 
-    /// 整屏宽 = 90 秒（对齐安卓版 `SEEK_SECONDS_PER_SCREEN`）
+    /// 整屏宽 = 90 秒（对齐安卓版 `SEEK_SECONDS_PER_SCREEN`；1.3.0 起可配 30/90/180）
     public static let seekSecondsPerScreen: Double = 90
+    /// 快进灵敏度三档（1.3.0）：30 / 90 / 180 秒每整屏，默认 90
+    public static let seekSecondsPerScreenOptions: [Double] = [30, 90, 180]
+    /// 把设置里的三档秒数清洗成可用值：非有限 / 非正数回落 90
+    public static func sanitizeSecondsPerScreen(_ value: Double) -> Double {
+        guard value.isFinite, value > 0 else { return seekSecondsPerScreen }
+        return min(max(value, 1), 600)
+    }
     /// 超过这个距离才算拖动（避免误判成点击）。和 `PlayerTapState.moveTolerance` 保持一致：
     /// 统一触摸流里"移动超过 12pt 就不再算点击"，同一刻开始拖动预览。
     public static let touchSlop: Double = 12
@@ -63,12 +70,15 @@ public enum PlayerGestureMath {
     }
 
     /// 快进/快退的目标位置（用**累计位移**，不是每帧增量）。
+    ///
+    /// - Parameter secondsPerScreen: 整屏宽对应的秒数（1.3.0 三档：30 / 90 / 180，默认 90）
     public static func seekTarget(basePositionMs: Int64, totalDx: Double,
-                                  screenWidth: Double, durationMs: Int64) -> Int64 {
+                                  screenWidth: Double, durationMs: Int64,
+                                  secondsPerScreen: Double = PlayerGestureMath.seekSecondsPerScreen) -> Int64 {
         guard screenWidth > 0, totalDx.isFinite else {
             return clampTimeMs(basePositionMs, durationMs: durationMs)
         }
-        let msPerPx = seekSecondsPerScreen * 1000 / screenWidth
+        let msPerPx = sanitizeSecondsPerScreen(secondsPerScreen) * 1000 / screenWidth
         let raw = Double(basePositionMs) + (totalDx * msPerPx).rounded()
         guard raw.isFinite else { return clampTimeMs(basePositionMs, durationMs: durationMs) }
         // Double -> Int64 之前先夹到安全范围，避免溢出陷阱
@@ -77,9 +87,10 @@ public enum PlayerGestureMath {
     }
 
     /// 快进/快退的提示秒数（相对起始位置的偏移）。
-    public static func seekFeedbackSeconds(totalDx: Double, screenWidth: Double) -> Int {
+    public static func seekFeedbackSeconds(totalDx: Double, screenWidth: Double,
+                                           secondsPerScreen: Double = PlayerGestureMath.seekSecondsPerScreen) -> Int {
         guard screenWidth > 0, totalDx.isFinite else { return 0 }
-        let msPerPx = seekSecondsPerScreen * 1000 / screenWidth
+        let msPerPx = sanitizeSecondsPerScreen(secondsPerScreen) * 1000 / screenWidth
         let seconds = (totalDx * msPerPx / 1000).rounded()
         guard seconds.isFinite else { return 0 }
         let bounded = min(max(seconds, -3600), 3600)
@@ -235,11 +246,13 @@ public struct PlayerDragState: Equatable, Sendable {
     /// - Parameters:
     ///   - currentPositionMs / durationMs / currentBrightness / currentVolume：
     ///     拖动刚开始那一刻的真实值（调用方在 `mode == .none` 时读一次即可）。
+    ///   - secondsPerScreen：整屏宽对应的快进秒数（1.3.0 三档 30 / 90 / 180，默认 90）
     @discardableResult
     public mutating func update(startX: Double, translationX: Double, translationY: Double,
                                 screenWidth: Double, screenHeight: Double,
                                 currentPositionMs: Int64, durationMs: Int64,
-                                currentBrightness: Double, currentVolume: Double) -> PlayerDragUpdate {
+                                currentBrightness: Double, currentVolume: Double,
+                                secondsPerScreen: Double = PlayerGestureMath.seekSecondsPerScreen) -> PlayerDragUpdate {
         if mode == .none {
             let resolved = PlayerGestureMath.resolveMode(totalDx: translationX, totalDy: translationY,
                                                          startX: startX, screenWidth: screenWidth)
@@ -267,10 +280,12 @@ public struct PlayerDragState: Equatable, Sendable {
             let target = PlayerGestureMath.seekTarget(basePositionMs: basePositionMs,
                                                       totalDx: translationX,
                                                       screenWidth: screenWidth,
-                                                      durationMs: durationMs)
+                                                      durationMs: durationMs,
+                                                      secondsPerScreen: secondsPerScreen)
             previewPositionMs = target
             previewFeedbackSeconds = PlayerGestureMath.seekFeedbackSeconds(totalDx: translationX,
-                                                                          screenWidth: screenWidth)
+                                                                           screenWidth: screenWidth,
+                                                                           secondsPerScreen: secondsPerScreen)
             return PlayerDragUpdate(mode: .seek,
                                     seekTargetMs: target,
                                     seekFeedbackSeconds: previewFeedbackSeconds)

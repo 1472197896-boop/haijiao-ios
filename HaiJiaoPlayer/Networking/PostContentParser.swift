@@ -183,49 +183,141 @@ public enum PostContentParser {
 ///    这里直接拼字符串。
 public enum MediaUrlResolver {
 
+    /// 解析媒体地址（1.3.0 修正）。
+    ///
+    /// 规则（按优先级）：
+    ///  1. **绝对地址**（`http://…` / `https://…`）：原样返回，只用 `UrlSanitizer.fix`
+    ///     清理/编码裸字符（裸中文、空格、双前缀、一层双重编码）；
+    ///  2. **协议相对**（`//host/path`）：补 base 的 scheme，再按 1 处理；
+    ///  3. **根相对**（`/path`）：从 origin 根开始拼，**不带 base 的目录**；
+    ///  4. **普通相对**（`../a.mp4` / `a.mp4`）：从**帖子所在目录**（base 去掉最后一段）
+    ///     开始，`../` 逐级回退；
+    ///  5. 路径段逐个用 `encodePathSegment` 编码（**保留合法 `%XX`**，裸中文/空格编码）；
+    ///  6. 查询串 / 片段只保留 **src 自己的**（原样），**绝不把 base 的查询串带给媒体**。
+    ///
+    /// 注意：这里**不用 `URLComponents`** —— 它会把已编码的 `%` 再编成 `%25`
+    /// （双重编码 → 404），也会把含裸中文的 base 直接判成 nil。全部按字符串解析。
     public static func resolveMediaUrl(_ src: String, baseUrl: String) -> String? {
-        guard let b = URLComponents(string: baseUrl),
-              let scheme = b.scheme, let host = b.host else { return nil }
-        let port = b.port.map { ":\($0)" } ?? ""
+        let raw = src.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
 
-        // 用 percentEncodedPath（仍是编码态），不要用 .path（会解码）
-        var rawPath = b.percentEncodedPath
-        if rawPath.isEmpty { rawPath = "/" }
+        // ---- 1. 绝对 URL：原样，仅清理/编码裸字符 ----
+        let lower = raw.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return UrlSanitizer.fix(raw)
+        }
+        // 其它协议（ftp: / file: / data: …）不是可播媒体地址
+        if let scheme = MediaUrlPolicy.scheme(of: raw), scheme != "http", scheme != "https" {
+            return nil
+        }
 
-        // base 目录段（去掉最后一段文件名）
-        var segments = rawPath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
-        if !segments.isEmpty { segments.removeLast() }
+        guard let base = parseBase(baseUrl) else { return nil }
 
-        var out: [String] = []
-        for s in src.split(separator: "/", omittingEmptySubsequences: true).map(String.init) {
-            if s == "." || s.isEmpty {
-                continue
-            } else if s == ".." {
+        // ---- 2. 协议相对 ----
+        if raw.hasPrefix("//") {
+            return UrlSanitizer.fix(base.scheme + ":" + raw)
+        }
+
+        // ---- 3/4. 相对地址：拆出 path 与 src 自己的 query / fragment ----
+        var srcPath = raw
+        var suffix = ""
+        if let cut = raw.firstIndex(where: { $0 == "?" || $0 == "#" }) {
+            srcPath = String(raw[raw.startIndex..<cut])
+            suffix = String(raw[cut...])
+        }
+
+        // 根相对从 origin 根开始；普通相对从 base 的目录开始
+        var out: [String] = srcPath.hasPrefix("/") ? [] : base.dirSegments
+        for s in srcPath.split(separator: "/", omittingEmptySubsequences: true).map(String.init) {
+            if s == "." { continue }
+            if s == ".." {
                 if !out.isEmpty { out.removeLast() }
-            } else {
-                out.append(encodePathSegment(s))
+                continue
             }
+            out.append(encodePathSegment(s))
         }
 
         let path = "/" + out.joined(separator: "/")
-        var result = "\(scheme)://\(host)\(port)\(path)"
-        if let q = b.percentEncodedQuery, !q.isEmpty {
-            result += "?" + q
+        return "\(base.scheme)://\(base.host)\(base.port)\(path)\(suffix)"
+    }
+
+    /// base URL 的组成部分（纯字符串解析）
+    private struct BaseParts {
+        let scheme: String
+        /// 已含 IPv6 的方括号
+        let host: String
+        /// "" 或 ":1234"
+        let port: String
+        /// 已编码的目录段（base 去掉最后一段文件名；base 以 `/` 结尾时不丢）
+        let dirSegments: [String]
+    }
+
+    private static func parseBase(_ baseUrl: String) -> BaseParts? {
+        let raw = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let schemeRange = raw.range(of: "://") else { return nil }
+        let scheme = String(raw[raw.startIndex..<schemeRange.lowerBound])
+        guard !scheme.isEmpty else { return nil }
+
+        var rest = String(raw[schemeRange.upperBound...])
+        // base 自己的 query / fragment 直接丢掉（不能带给媒体）
+        if let cut = rest.firstIndex(where: { $0 == "?" || $0 == "#" }) {
+            rest = String(rest[rest.startIndex..<cut])
         }
-        return result
+
+        let pathStart = rest.firstIndex(of: "/") ?? rest.endIndex
+        let authority = String(rest[rest.startIndex..<pathStart])
+        let path = pathStart < rest.endIndex ? String(rest[pathStart...]) : "/"
+        guard !authority.isEmpty else { return nil }
+
+        var host = authority
+        var port = ""
+        if authority.hasPrefix("[") {
+            guard let close = authority.firstIndex(of: "]") else { return nil }
+            host = String(authority[authority.startIndex...close])
+            port = String(authority[authority.index(after: close)...])
+        } else if let colon = authority.lastIndex(of: ":") {
+            host = String(authority[authority.startIndex..<colon])
+            port = String(authority[colon...])
+        }
+        // 凭据（user:pass@）不参与拼地址
+        if let at = host.lastIndex(of: "@") {
+            host = String(host[host.index(after: at)...])
+        }
+        guard !host.isEmpty else { return nil }
+
+        var dirs = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        // base 以 "/" 结尾 → 本身就是目录，不丢最后一段
+        if !path.hasSuffix("/") && !dirs.isEmpty { dirs.removeLast() }
+        return BaseParts(scheme: scheme, host: host, port: port, dirSegments: dirs)
     }
 
     /// 编码单个路径段。
     ///
-    /// 注意：空格必须变 `%20`（`+` 在路径里是字面量，不是空格）。
-    /// 这里手工按 UTF-8 字节处理，只放行 RFC 3986 的 pchar。
+    /// 注意：
+    ///  - 空格必须变 `%20`（`+` 在路径里是字面量，不是空格）；
+    ///  - **合法的 `%XX` 三元组原样保留**（1.3.0 修正：以前会把 `%` 编成 `%25`，
+    ///    服务端已编码的地址会被二次编码 → 404）；
+    ///  - 裸中文 / `[]` / `（）` 按 UTF-8 字节编码；
+    ///  - 只放行 RFC 3986 的 pchar。
     public static func encodePathSegment(_ seg: String) -> String {
         // RFC 3986 pchar = unreserved / pct-encoded / sub-delims / ":" / "@"
         // sub-delims = "!" "$" "&" "'" "(" ")" "*" "+" "," ";" "="
         let unreservedExtra = "-._~!$&'()*+,;=:@"
+        let bytes = Array(seg.utf8)
         var out = ""
-        for b in seg.utf8 {
-            let v = Int(b)
+        out.reserveCapacity(bytes.count)
+        var i = 0
+        while i < bytes.count {
+            let v = Int(bytes[i])
+            if v == 0x25 /* % */ && i + 2 < bytes.count
+                && isHexByte(bytes[i + 1]) && isHexByte(bytes[i + 2]) {
+                // 已编码三元组：原样保留
+                out.append("%")
+                out.append(Character(UnicodeScalar(bytes[i + 1])))
+                out.append(Character(UnicodeScalar(bytes[i + 2])))
+                i += 3
+                continue
+            }
             let c = Character(UnicodeScalar(v & 0x7F)!)
             if v < 0x80 && (c.isLetter || c.isNumber || unreservedExtra.contains(c)) {
                 out.append(c)
@@ -235,8 +327,14 @@ public enum MediaUrlResolver {
                 out.append(hex[hex.index(hex.startIndex, offsetBy: (v >> 4) & 0xF)])
                 out.append(hex[hex.index(hex.startIndex, offsetBy: v & 0xF)])
             }
+            i += 1
         }
         return out
+    }
+
+    private static func isHexByte(_ b: UInt8) -> Bool {
+        let c = Character(UnicodeScalar(b))
+        return ("0"..."9").contains(c) || ("a"..."f").contains(c) || ("A"..."F").contains(c)
     }
 
     /// 从帖子 URL 里取文件名（去 .html），当唯一 id

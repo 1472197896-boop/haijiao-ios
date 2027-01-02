@@ -28,6 +28,12 @@ let package = Package(
                 "Core/HomeCatalog.swift",
                 "Core/ReaderMath.swift",
                 "Core/PlayerGestureState.swift",
+                // 1.3.0 新增的纯逻辑（只 import Foundation，Linux 可测）
+                "Core/MediaPolicy.swift",
+                "Core/HomeSnapshot.swift",
+                "Core/Player130Rules.swift",
+                "Core/Reader130Rules.swift",
+                "Core/ImageAspectRules.swift",
                 "Networking/UrlSanitizer.swift",
                 "Networking/PostContentParser.swift",
                 "Networking/APIClient.swift",

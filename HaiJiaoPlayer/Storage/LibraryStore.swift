@@ -56,6 +56,14 @@ public final class LibraryStore: ObservableObject {
         static let readingPositions = "haijiao.library.reading_positions.v1"
         static let videoCounts = "haijiao.library.video_counts.v1"
         static let videoSessions = "haijiao.library.video_sessions.v1"
+
+        // 1.3.0：按 URL / 帖子 key 单独存的键，统一用前缀，清理时按前缀扫
+        /// 视频书签：`bookmarks:<归一化视频 URL>` → `[Int64]`（毫秒，升序去重）
+        static let bookmarkPrefix = "bookmarks:"
+        /// 每视频倍速：`video_speed:<归一化视频 URL>` → `Double`
+        static let videoSpeedPrefix = "video_speed:"
+        /// 阅读锚点：`reading_anchor:<帖子 key>` → `String`
+        static let anchorPrefix = "reading_anchor:"
     }
 
     // 内存缓存（读写都在 @MainActor 上同步完成）
@@ -258,19 +266,11 @@ public final class LibraryStore: ObservableObject {
         touch()
     }
 
-    /// 删除一条阅读历史（同时删掉它的阅读次数和阅读位置），**不动收藏**。
+    /// 删除一条阅读历史（同时删掉它的阅读次数、阅读位置和阅读锚点），**不动收藏**。
     public func removeRead(_ post: Post) {
         let k = LibraryStore.key(for: post)
         guard !k.isEmpty else { return }
-
-        var changed = false
-        if let idx = historyList.firstIndex(where: { LibraryStore.key(for: $0) == k }) {
-            historyList.remove(at: idx)
-            changed = true
-        }
-        if readCountMap.removeValue(forKey: k) != nil { changed = true }
-        if positionMap.removeValue(forKey: k) != nil { changed = true }
-        guard changed else { return }
+        guard removeReadEntry(key: k) else { return }
 
         store(historyList, key: Keys.history)
         store(readCountMap, key: Keys.readCounts)
@@ -278,16 +278,266 @@ public final class LibraryStore: ObservableObject {
         touch()
     }
 
-    /// 清空全部阅读历史 + 阅读次数 + 阅读位置（**不动收藏**，也不动观看记录）。
-    public func clearReading() {
-        guard !historyList.isEmpty || !readCountMap.isEmpty || !positionMap.isEmpty else { return }
-        historyList.removeAll()
-        readCountMap.removeAll()
-        positionMap.removeAll()
+    /// 批量删除阅读历史（首页历史多选删除用）。**不动收藏**，也不动观看记录。
+    ///
+    /// - Parameter posts: 选中的帖子（按 `LibraryStore.key(for:)` 去重）
+    /// - Returns: **实际删除的条数**（没有本地记录的帖子不计入）
+    @discardableResult
+    public func removeReads(_ posts: [Post]) -> Int {
+        var seen = Set<String>()
+        var removed = 0
+        for p in posts {
+            let k = LibraryStore.key(for: p)
+            guard !k.isEmpty, !seen.contains(k) else { continue }
+            seen.insert(k)
+            if removeReadEntry(key: k) { removed += 1 }
+        }
+        guard removed > 0 else { return 0 }
+
         store(historyList, key: Keys.history)
         store(readCountMap, key: Keys.readCounts)
         store(positionMap, key: Keys.readingPositions)
         touch()
+        return removed
+    }
+
+    /// 清空全部阅读历史 + 阅读次数 + 阅读位置 + 阅读锚点（**不动收藏**，也不动观看记录）。
+    public func clearReading() {
+        let anchors = anchorKeys()
+        guard !historyList.isEmpty || !readCountMap.isEmpty || !positionMap.isEmpty || !anchors.isEmpty else { return }
+        historyList.removeAll()
+        readCountMap.removeAll()
+        positionMap.removeAll()
+        for k in anchors { defaults.removeObject(forKey: k) }
+        store(historyList, key: Keys.history)
+        store(readCountMap, key: Keys.readCounts)
+        store(positionMap, key: Keys.readingPositions)
+        touch()
+    }
+
+    // MARK: - 阅读锚点（1.3.0）
+
+    /// 保存阅读锚点（长图文：`img:` / `video:` + 规范化 URL，或正文前 16 字）。
+    /// 空锚点 = 删除该帖的锚点。无痕不写。
+    public func saveAnchor(_ post: Post, anchor: String) {
+        guard !isIncognito else { return }
+        let k = LibraryStore.key(for: post)
+        guard !k.isEmpty else { return }
+        let key = Keys.anchorPrefix + k
+        let trimmed = anchor.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            defaults.removeObject(forKey: key)
+            return
+        }
+        defaults.set(trimmed, forKey: key)
+        touch()
+    }
+
+    /// 上次的阅读锚点。没有 / 无痕返回空串。
+    public func readAnchor(for post: Post) -> String {
+        if isIncognito { return "" }
+        let k = LibraryStore.key(for: post)
+        guard !k.isEmpty else { return "" }
+        return defaults.string(forKey: Keys.anchorPrefix + k) ?? ""
+    }
+
+    // MARK: - 视频书签（1.3.0）
+
+    /// 某个视频的全部书签（毫秒，升序去重）。无痕返回空数组。
+    public func videoBookmarks(url: String) -> [Int64] {
+        if isIncognito { return [] }
+        let key = bookmarkKey(for: url)
+        guard !key.isEmpty else { return [] }
+        let stored = LibraryStore.decode([Int64].self, from: defaults, key: key) ?? []
+        return LibraryStore.sortedUnique(stored)
+    }
+
+    /// 加一个书签（毫秒）。返回加完后的完整书签列表（升序去重）。
+    ///
+    ///  - 相同位置（毫秒值完全相等）不重复添加；
+    ///  - 空 URL / 负数位置 / 无痕：不写，原样返回当前列表（无痕为空数组）。
+    @discardableResult
+    public func addVideoBookmark(url: String, positionMs: Int64) -> [Int64] {
+        if isIncognito { return [] }
+        let key = bookmarkKey(for: url)
+        guard !key.isEmpty, positionMs >= 0 else { return videoBookmarks(url: url) }
+        var list = videoBookmarks(url: url)
+        if !list.contains(positionMs) {
+            list.append(positionMs)
+            list = LibraryStore.sortedUnique(list)
+            store(list, key: key)
+            touch()
+        }
+        return list
+    }
+
+    /// 删一个书签（毫秒）。返回删完后的完整书签列表（升序去重）。
+    @discardableResult
+    public func removeVideoBookmark(url: String, positionMs: Int64) -> [Int64] {
+        if isIncognito { return [] }
+        let key = bookmarkKey(for: url)
+        guard !key.isEmpty else { return [] }
+        var list = videoBookmarks(url: url)
+        guard let idx = list.firstIndex(of: positionMs) else { return list }
+        list.remove(at: idx)
+        if list.isEmpty {
+            defaults.removeObject(forKey: key)
+        } else {
+            store(list, key: key)
+        }
+        touch()
+        return list
+    }
+
+    // MARK: - 每视频倍速（1.3.0）
+
+    /// 某个视频单独记住的倍速（0.25...4）。没有 / 无痕返回 nil（调用方回落全局倍速）。
+    public func videoSpeed(url: String) -> Double? {
+        if isIncognito { return nil }
+        let key = speedKey(for: url)
+        guard !key.isEmpty else { return nil }
+        guard let v = defaults.object(forKey: key) as? Double, v.isFinite else { return nil }
+        return LibraryStore.clampSpeed(v)
+    }
+
+    /// 保存某个视频的倍速（夹到 0.25...4；NaN / 无穷回落 1.0）。无痕不写。
+    public func setVideoSpeed(url: String, speed: Double) {
+        if isIncognito { return }
+        let key = speedKey(for: url)
+        guard !key.isEmpty else { return }
+        defaults.set(LibraryStore.clampSpeed(speed), forKey: key)
+        touch()
+    }
+
+    // MARK: - 网络开关 / 快进灵敏度（1.3.0，透传 AppSettings）
+
+    /// 是否允许非内网明文 http 服务器地址。
+    ///
+    /// 持久化在 `AppSettings`（键 `haijiao.allow_public_http`），这里只是只读透传，
+    /// 保证「设置页」和「纯逻辑层」读的是同一份值，不会出现两处配置打架。
+    public var allowPublicHttp: Bool {
+        get { AppSettings.shared.allowPublicHttp }
+        set { AppSettings.shared.allowPublicHttp = newValue }
+    }
+
+    /// 快进灵敏度（30 / 90 / 180 秒，默认 90）。
+    ///
+    /// 持久化在 `AppSettings`（键 `haijiao.seek_seconds_per_screen`），这里只是透传。
+    public var seekSecondsPerScreen: Int {
+        get { AppSettings.shared.seekSecondsPerScreen }
+        set { AppSettings.shared.seekSecondsPerScreen = newValue }
+    }
+
+    // MARK: - 备份排除（1.3.0）
+
+    /// 把可识别的本地数据排除 iCloud / iTunes 备份，返回成功标记的文件数。
+    ///
+    /// 说明：
+    ///  - **UserDefaults 的 plist（`Library/Preferences/com.haijiao.player.plist`）**：
+    ///    这里会尽力设 `isExcludedFromBackup`，但 iOS 在写入偏好设置后可能重建 plist，
+    ///    该标记**不保证长期有效**，属于「能做就做」；
+    ///  - **首页离线快照**（`HomeSnapshotStore`，`Application Support/HaiJiaoPlayer/HomeSnapshot`）：
+    ///    文件型存储，写入时已标记排除，这里再补一次；
+    ///  - 收藏 / 历史 / 进度 / 书签 / 倍速 / 锚点都走 UserDefaults，**无法可靠排除备份**。
+    ///
+    /// 这个方法幂等，重复调用无副作用（由 `RootView` 启动时调用一次）。
+    @discardableResult
+    public func applyBackupExclusion() -> Int {
+        var count = HomeSnapshotStore.applyBackupExclusion()
+        #if canImport(Darwin)
+        let fm = FileManager.default
+        if let lib = fm.urls(for: .libraryDirectory, in: .userDomainMask).first {
+            let prefs = lib.appendingPathComponent("Preferences", isDirectory: true)
+            if let items = try? fm.contentsOfDirectory(at: prefs, includingPropertiesForKeys: nil) {
+                for f in items where f.pathExtension == "plist" && f.lastPathComponent.hasPrefix("com.haijiao") {
+                    if LibraryStore.markExcludedFromBackup(f) { count += 1 }
+                }
+            }
+        }
+        #endif
+        return count
+    }
+
+    // MARK: - 内部：新键的清理 / 工具
+
+    private func bookmarkKey(for url: String) -> String {
+        let k = historyKey(url)
+        return k.isEmpty ? "" : Keys.bookmarkPrefix + k
+    }
+
+    private func speedKey(for url: String) -> String {
+        let k = historyKey(url)
+        return k.isEmpty ? "" : Keys.videoSpeedPrefix + k
+    }
+
+    /// 当前所有锚点键（`reading_anchor:<postKey>`）
+    private func anchorKeys() -> [String] {
+        Array(defaults.dictionaryRepresentation().keys).filter { $0.hasPrefix(Keys.anchorPrefix) }
+    }
+
+    /// 删除某个视频的书签 + 倍速键
+    private func removeVideoExtras(for url: String) {
+        let bk = bookmarkKey(for: url)
+        if !bk.isEmpty { defaults.removeObject(forKey: bk) }
+        let sk = speedKey(for: url)
+        if !sk.isEmpty { defaults.removeObject(forKey: sk) }
+    }
+
+    /// 清空所有书签键 + 倍速键（返回清掉的键数）
+    @discardableResult
+    private func removeAllVideoExtras() -> Int {
+        var count = 0
+        let keys = Array(defaults.dictionaryRepresentation().keys)
+        for k in keys where k.hasPrefix(Keys.bookmarkPrefix) || k.hasPrefix(Keys.videoSpeedPrefix) {
+            defaults.removeObject(forKey: k)
+            count += 1
+        }
+        return count
+    }
+
+    /// 删一条阅读记录（历史 + 次数 + 位置 + 锚点，**不落盘、不 touch**）。返回是否有变化。
+    private func removeReadEntry(key k: String) -> Bool {
+        var changed = false
+        if let idx = historyList.firstIndex(where: { LibraryStore.key(for: $0) == k }) {
+            historyList.remove(at: idx)
+            changed = true
+        }
+        if readCountMap.removeValue(forKey: k) != nil { changed = true }
+        if positionMap.removeValue(forKey: k) != nil { changed = true }
+        let anchorKey = Keys.anchorPrefix + k
+        if defaults.object(forKey: anchorKey) != nil {
+            defaults.removeObject(forKey: anchorKey)
+            changed = true
+        }
+        return changed
+    }
+
+    /// 书签列表：去重 + 升序
+    private static func sortedUnique(_ values: [Int64]) -> [Int64] {
+        Array(Set(values.filter { $0 >= 0 })).sorted()
+    }
+
+    /// 倍速夹到 0.25...4，NaN / 无穷回落 1.0
+    private static func clampSpeed(_ speed: Double) -> Double {
+        guard speed.isFinite else { return 1.0 }
+        return Swift.min(Swift.max(speed, 0.25), 4.0)
+    }
+
+    private static func markExcludedFromBackup(_ url: URL) -> Bool {
+        #if canImport(Darwin)
+        var target = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        do {
+            try target.setResourceValues(values)
+            return true
+        } catch {
+            return false
+        }
+        #else
+        _ = url
+        return false
+        #endif
     }
 
     /// 阅读次数表：key = 归一化 postUrl（`post.historyKey`），value = 次数。无痕返回空字典。
@@ -412,6 +662,10 @@ public final class LibraryStore: ObservableObject {
         let raw = url.trimmingCharacters(in: .whitespacesAndNewlines)
         if !raw.isEmpty && raw != k { PlayProgressStore.shared.clear(url: raw) }
 
+        // 1.3.0：书签 + 每视频倍速跟着一起清（删观看记录 = 这条视频的本地数据全清）
+        removeVideoExtras(for: k)
+        if !raw.isEmpty && raw != k { removeVideoExtras(for: raw) }
+
         // 即使本地没有会话（只有续播进度）也要让列表刷新
         touch()
     }
@@ -424,6 +678,8 @@ public final class LibraryStore: ObservableObject {
         videoCountMap.removeAll()
         store(videoSessionMap, key: Keys.videoSessions)
         store(videoCountMap, key: Keys.videoCounts)
+        // 1.3.0：书签 + 每视频倍速一起清
+        removeAllVideoExtras()
         touch()
     }
 

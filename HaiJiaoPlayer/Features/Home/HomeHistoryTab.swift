@@ -34,6 +34,8 @@ struct HomeHistoryTab: View {
     @State private var selected: Set<String> = []
     @State private var postTarget: PostTarget?
     @State private var playTarget: PlayTarget?
+    /// 1.3.0：删除前的二次确认（不再点一下就删）
+    @State private var confirmDelete = false
     /// 长按生效后短暂屏蔽点击，避免「长按松手」又触发打开（进入多选后点击只切换选中）
     @State private var suppressTapUntil: Date = .distantPast
 
@@ -49,7 +51,10 @@ struct HomeHistoryTab: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    .onChange(of: segment) { _, _ in exitSelection() }
+                    .onChange(of: segment) { _, _ in
+                        confirmDelete = false
+                        exitSelection()
+                    }
 
                     if selecting {
                         selectionBar
@@ -61,6 +66,13 @@ struct HomeHistoryTab: View {
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
+                        if model.showsOfflineBanner {
+                            HomeOfflineBanner(fromCache: model.fromCache,
+                                              savedAtMs: model.snapshotSavedAtMs,
+                                              refreshing: model.loading) {
+                                Task { await model.load(settings.serverURL) }
+                            }
+                        }
                         if settings.incognito {
                             incognitoState
                         } else {
@@ -88,7 +100,15 @@ struct HomeHistoryTab: View {
             PostDetailView(post: target.post, sequence: target.sequence)
         }
         .navigationDestination(item: $playTarget) { target in
-            PlayerView(url: target.url, title: target.title, author: target.author, date: target.date)
+            homePlayer(url: target.url, title: target.title, author: target.author, date: target.date,
+                       playlist: target.playlist, postTitle: target.postTitle, postUrl: target.postUrl)
+        }
+        // 1.3.0：删除前二次确认（文案明确说「只删历史，不动收藏」）
+        .alert(deleteConfirmTitle, isPresented: $confirmDelete) {
+            Button("删除", role: .destructive) { performDelete() }
+            Button("取消", role: .cancel) { }
+        } message: {
+            Text(deleteConfirmMessage)
         }
     }
 
@@ -152,7 +172,8 @@ struct HomeHistoryTab: View {
             .buttonStyle(.plain)
 
             Button {
-                deleteSelected()
+                // 1.3.0：先弹二次确认，确认后才真删（不再点一下就删）
+                confirmDelete = true
             } label: {
                 Text("删除")
                     .font(.caption.weight(.semibold))
@@ -235,11 +256,15 @@ struct HomeHistoryTab: View {
                                               in: model.posts,
                                               videos: model.videos,
                                               daily: model.dailyPost)
+            // 1.3.0：进度里带的帖子元数据优先（断网 / 目录里没有也能点进去看到正确标题）
+            let progressAuthor = item.author.trimmingCharacters(in: .whitespacesAndNewlines)
+            let progressDate = item.date.trimmingCharacters(in: .whitespacesAndNewlines)
             rows.append(WatchRow(id: key,
                                  url: item.url,
                                  title: title,
-                                 author: post?.author ?? "",
-                                 date: post?.date ?? "",
+                                 author: progressAuthor.isEmpty ? (post?.author ?? "") : progressAuthor,
+                                 date: progressDate.isEmpty ? (post?.date ?? "") : progressDate,
+                                 postUrl: item.postUrl.isEmpty ? (post?.postUrl ?? "") : item.postUrl,
                                  percent: percent,
                                  finished: item.finished,
                                  views: views,
@@ -334,7 +359,8 @@ struct HomeHistoryTab: View {
         if selecting {
             toggle(row.id)
         } else {
-            playTarget = PlayTarget(url: row.url, title: row.title, author: row.author, date: row.date)
+            playTarget = PlayTarget(url: row.url, title: row.title, author: row.author, date: row.date,
+                                    playlist: [], postTitle: row.title, postUrl: row.postUrl)
         }
     }
 
@@ -359,27 +385,67 @@ struct HomeHistoryTab: View {
         }
     }
 
-    private func deleteSelected() {
+    // MARK: - 1.3.0：二次确认 + 批量删除（返回实际删除数）
+
+    /// 当前分段的记录类型（确认文案用）
+    private var deleteKind: String {
+        segment == .watching ? "观看记录" : "阅读记录"
+    }
+
+    private var deleteConfirmTitle: String {
+        "删除所选 \(selected.count) 条\(deleteKind)？"
+    }
+
+    private var deleteConfirmMessage: String {
+        "只删除\(deleteKind)，不动收藏。"
+    }
+
+    /// 二次确认里的「删除」：按**实际删除数**提示；一条都没删掉就保留选择并说明原因。
+    private func performDelete() {
         let picked = selected
-        if picked.isEmpty {
+        guard !picked.isEmpty else {
             exitSelection()
             return
         }
+        let removed: Int
         if segment == .watching {
             let rows = watchRows.filter { picked.contains($0.id) }
-            for row in rows {
-                library.deleteVideoRecord(row.url)
-            }
-            exitSelection()
-            toast("已删除 \(rows.count) 条观看记录")
+            removed = deleteWatchRows(rows)
         } else {
             let rows = readRows.filter { picked.contains($0.id) }
-            for row in rows {
-                library.removeRead(row.post)
-            }
-            exitSelection()
-            toast("已删除 \(rows.count) 条阅读记录")
+            removed = deleteReadRows(rows.map { $0.post })
         }
+        if removed == 0 {
+            // 没删掉任何东西（数据可能已经被别处删了）：保留选择，只提示
+            toast(HomeCatalog.deleteMessage(kind: deleteKind, removed: 0))
+            return
+        }
+        exitSelection()
+        toast(HomeCatalog.deleteMessage(kind: deleteKind, removed: removed))
+    }
+
+    /// 批量删除观看记录：续播进度（`PlayProgressStore.clear(urls:)` 批量）+ 次数/会话
+    /// （`LibraryStore.deleteVideoRecord`），返回**实际**删除的条数（原本就存在的才算）。
+    private func deleteWatchRows(_ rows: [WatchRow]) -> Int {
+        let urls = rows.map { $0.url }
+        var existing = 0
+        for url in urls where progressStore.progress(for: url) != nil || library.videoCount(for: url) > 0 {
+            existing += 1
+        }
+        guard existing > 0 else { return 0 }
+        progressStore.clear(urls: urls)
+        for url in urls {
+            library.deleteVideoRecord(url)
+        }
+        return existing
+    }
+
+    /// 批量删除阅读记录，返回**实际**删除的条数。
+    ///
+    /// 组 A 的 `LibraryStore.removeReads(_:)` 会按 key 去重并返回真实删除数；
+    /// 先用 `HomeCatalog.uniqueReadPosts` 去重（纯逻辑，有单测）再交给它。
+    private func deleteReadRows(_ posts: [Post]) -> Int {
+        library.removeReads(HomeCatalog.uniqueReadPosts(posts))
     }
 }
 
@@ -391,6 +457,8 @@ struct WatchRow {
     let title: String
     let author: String
     let date: String
+    /// 1.3.0：所属帖子页地址（进度里带的 / 目录里找的，可为空）
+    let postUrl: String
     let percent: Int?
     let finished: Bool
     let views: Int
@@ -410,6 +478,12 @@ struct PlayTarget: Identifiable, Hashable {
     let title: String
     let author: String
     let date: String
+    /// 1.3.0：同帖 playlist（历史里的单条没有同帖信息，默认空）
+    var playlist: [PlayerVideo] = []
+    /// 所属帖子标题（默认空）
+    var postTitle: String = ""
+    /// 所属帖子页地址（默认空）
+    var postUrl: String = ""
 }
 
 /// 帖子详情目标（带上一篇/下一篇顺序）
@@ -537,7 +611,7 @@ struct ReadCard: View {
                     HomeBadge(text: "视频", icon: "play.circle.fill")
                 }
                 if !row.post.date.isEmpty {
-                    Text(row.post.shortDate)
+                    Text(HomeCatalog.shortDate(row.post.date))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }

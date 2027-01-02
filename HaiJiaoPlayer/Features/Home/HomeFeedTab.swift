@@ -11,6 +11,7 @@ struct HomeFeedTab: View {
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.colorScheme) private var scheme
     @ObservedObject private var library = LibraryStore.shared
+    @EnvironmentObject private var progressStore: PlayProgressStore
 
     @State private var query = ""
     @State private var filter = HomeCatalog.Filter()
@@ -21,12 +22,20 @@ struct HomeFeedTab: View {
             let columns = HomeCatalog.columnCount(forWidth: Double(geo.size.width))
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
+                    if model.showsOfflineBanner {
+                        HomeOfflineBanner(fromCache: model.fromCache,
+                                          savedAtMs: model.snapshotSavedAtMs,
+                                          refreshing: model.loading) {
+                            Task { await model.load(settings.serverURL) }
+                        }
+                    }
                     if let message = model.errorMessage {
                         errorBanner(message)
                     }
+                    continueSection
                     dailySection
                     randomCard
-                    HomeSearchField(placeholder: "搜索标题或作者", text: $query)
+                    HomeSearchField(placeholder: "搜索标题或作者（空格分隔多个词）", text: $query)
                     if trimmedQuery.isEmpty {
                         authorSection(columns: columns)
                     } else {
@@ -48,7 +57,8 @@ struct HomeFeedTab: View {
         // Tab 子页的 navigation toolbar 在真机上可能不显示，还会盖掉根层齿轮。
         // 刷新靠下拉 `.refreshable` 与错误横幅里的「重试」。
         .navigationDestination(item: $randomPost) { post in
-            PlayerView(url: post.safeUrl, title: post.title, author: post.author, date: post.date)
+            homePlayer(url: post.safeUrl, title: post.title, author: post.author, date: post.date,
+                       playlist: [], postTitle: post.title, postUrl: post.safePostUrl)
         }
     }
 
@@ -70,6 +80,102 @@ struct HomeFeedTab: View {
                            query: trimmedQuery,
                            filter: effectiveFilter,
                            isRead: { library.isRead($0) })
+    }
+
+    // MARK: - 继续观看 / 继续阅读（1.3.0）
+
+    /// 最近一条没看完的观看记录（无痕隐藏）
+    private var continueWatching: ContinueWatchingModel? {
+        guard !settings.incognito else { return nil }
+        guard let item = HomeCatalog.continueWatching(progress: progressStore.recent(limit: 50)) else { return nil }
+        let post = HomeCatalog.videoPost(for: item.url,
+                                         in: model.posts,
+                                         videos: model.videos,
+                                         daily: model.dailyPost)
+        let title = HomeCatalog.playTitle(url: item.url,
+                                          in: model.posts,
+                                          videos: model.videos,
+                                          daily: model.dailyPost)
+        return ContinueWatchingModel(url: item.url,
+                                     title: title,
+                                     author: post?.author ?? "",
+                                     date: post?.date ?? "",
+                                     percent: HomeCatalog.percent(positionMs: item.positionMs,
+                                                                  durationMs: item.durationMs),
+                                     trailing: HomeCatalog.resumeText(positionMs: item.resumePosition),
+                                     postTitle: HomeCatalog.parentTitle(for: item.url,
+                                                                        in: model.posts,
+                                                                        videos: model.videos,
+                                                                        daily: model.dailyPost),
+                                     postUrl: post?.postUrl ?? "")
+    }
+
+    /// 最近阅读的一篇（无痕隐藏）
+    private var continueReading: Post? {
+        guard !settings.incognito else { return nil }
+        guard let saved = HomeCatalog.continueReading(history: library.history()) else { return nil }
+        return HomeCatalog.restore(saved, in: model.posts)
+    }
+
+    /// 首页顶部的「继续观看 / 继续阅读」两张卡片；都没有就整块不显示。
+    @ViewBuilder private var continueSection: some View {
+        let watching = continueWatching
+        let reading = continueReading
+        if watching != nil || reading != nil {
+            VStack(alignment: .leading, spacing: 10) {
+                if let item = watching {
+                    NavigationLink(value: HomeRoute.player(url: item.url,
+                                                           title: item.title,
+                                                           author: item.author,
+                                                           date: item.date,
+                                                           playlist: [],
+                                                           postTitle: item.postTitle,
+                                                           postUrl: item.postUrl)) {
+                        HomeContinueCard(icon: "play.circle.fill",
+                                         kicker: "继续观看",
+                                         title: item.title,
+                                         subtitle: continueSubtitle(author: item.author, date: item.date),
+                                         percent: item.percent,
+                                         trailing: item.trailing)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("继续观看 \(item.title)，\(item.trailing)")
+                }
+                if let post = reading {
+                    NavigationLink(value: HomeRoute.post(post, [post])) {
+                        HomeContinueCard(icon: "book.fill",
+                                         kicker: "继续阅读",
+                                         title: HomeCatalog.displayTitle(post),
+                                         subtitle: continueSubtitle(author: post.author, date: post.date),
+                                         percent: nil,
+                                         trailing: "继续阅读")
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("继续阅读 \(HomeCatalog.displayTitle(post))")
+                }
+            }
+        }
+    }
+
+    /// 「作者 · 日期」副标题（缺的字段直接不显示，不补占位）
+    private func continueSubtitle(author: String, date: String) -> String {
+        var parts: [String] = []
+        let name = author.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty { parts.append(name) }
+        let day = HomeCatalog.shortDate(date)
+        if !day.isEmpty { parts.append(day) }
+        return parts.joined(separator: " · ")
+    }
+
+    /// 「随便看」要避开的 key：非无痕时取最近看过的视频（无痕只用 ViewModel 的内存记忆）
+    private var randomAvoidingKeys: Set<String> {
+        guard !settings.incognito else { return [] }
+        var keys = Set<String>()
+        for item in progressStore.recent(limit: 50) {
+            let key = HomeCatalog.pageKey(item.url)
+            if !key.isEmpty { keys.insert(key) }
+        }
+        return keys
     }
 
     // MARK: - 错误横幅
@@ -154,7 +260,7 @@ struct HomeFeedTab: View {
         Button {
             guard !model.randomLoading else { return }
             Task {
-                if let post = await model.randomVideo(settings.serverURL) {
+                if let post = await model.randomVideo(settings.serverURL, avoiding: randomAvoidingKeys) {
                     randomPost = post
                 } else {
                     toast("没有可播放的视频")
@@ -165,7 +271,7 @@ struct HomeFeedTab: View {
                 Image(systemName: "shuffle").font(.title3.weight(.semibold))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(model.randomLoading ? "找片中…" : "随便看").font(.headline)
-                    Text("随机挑一个视频直接播放").font(.caption).opacity(0.85)
+                    Text("随机挑一个视频直接播放（避开刚看过的）").font(.caption).opacity(0.85)
                 }
                 Spacer(minLength: 0)
                 if model.randomLoading {
@@ -243,7 +349,7 @@ struct HomeFeedTab: View {
         if list.isEmpty {
             HomeEmptyState(icon: "magnifyingglass",
                            title: "没有找到相关帖子",
-                           detail: "试试更短的关键词，也可以用作者名搜索。",
+                           detail: "多个关键词用空格分隔，每个词都要命中；试试少写几个词或换更短的关键词。",
                            actionLabel: "重置筛选",
                            action: {
                                query = ""

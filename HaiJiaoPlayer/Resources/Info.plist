@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.1.1</string>
+	<string>1.3.0</string>
 	<key>CFBundleVersion</key>
-	<string>4</string>
+	<string>6</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UILaunchScreen</key>
@@ -52,6 +52,12 @@
 	-->
 	<key>NSAppTransportSecurity</key>
 	<dict>
+		<!--
+		  1.3.0：设置页新增「允许非内网明文地址」（AppSettings.allowPublicHttp）。
+		  这里**没有**加 NSAllowsArbitraryLoads —— ATS 仍然按域名例外放行，
+		  也就是说公网 http 服务器即使打开了开关，能否真正连通还取决于 ATS；
+		  建议公网地址用 https（https 一律放行，不需要任何例外）。
+		-->
 		<key>NSExceptionDomains</key>
 		<dict>
 			<key>192.168.8.210</key>

@@ -15,6 +15,15 @@ import UIKit
 ///
 /// 切页：立刻重置缩放/平移，并用 `RemoteImageLoader` 顺序预取相邻各一张
 /// （无痕模式不预取、不写内存缓存，也不走系统 URL 缓存）。
+///
+/// 1.3.0（P0 坏图退出）：
+///  - 关闭 / 页码·缩放 / 收藏 / 上一张 / 下一张 放进**独立于 `showChrome` 的常驻层**
+///    （`persistentControls`）：加载中、加载失败（坏图）、加载成功三种状态下都能关闭 / 翻页；
+///    单击只是把它的视觉淡下去，不会卸载 —— 1.1.1 里整条 chrome 跟着 `showChrome` 消失，
+///    滑到坏图后既关不掉也翻不了页；
+///  - 相邻图预取与当前图**并行**启动，不依赖当前图是否成功（坏图也能把下一张提前拉好）；
+///  - 自带 `PrivacyShieldOverlay`（fullScreenCover 盖不到根视图的遮罩）；
+///  - 解码用 ImageIO 按查看器上限降采样（2048px），不再整图解码。
 @MainActor
 public struct ImageViewerView: View {
 
@@ -92,8 +101,14 @@ public struct ImageViewerView: View {
                 }
             }
 
+            // 1.3.0（P0 坏图退出）：控制层**独立于 `showChrome`**，永远挂载、永远可点。
+            // 加载中 / 失败 / 成功都能关闭、翻页、收藏；单击只是把它的视觉"淡下去"，不卸载视图，
+            // 所以滑到坏图后依然能关掉或跳到下一张（1.1.1 里整条 chrome 跟着 showChrome 一起没了）。
+            persistentControls
+
+            // 纯装饰（顶部渐变 + 底部提示文字）：随 showChrome 显隐，不接收点击
             if showChrome {
-                chrome
+                infoChrome
             }
         }
         .statusBarHidden(true)
@@ -103,6 +118,8 @@ public struct ImageViewerView: View {
         .onDisappear {
             loader.reset()
         }
+        // 1.3.0：全屏图片查看器自带一层后台遮罩（根视图的 overlay 盖不到 fullScreenCover）
+        .overlay { PrivacyShieldOverlay() }
     }
 
     // MARK: - 图片层
@@ -172,24 +189,45 @@ public struct ImageViewerView: View {
         }
     }
 
-    // MARK: - 顶部栏 / 箭头 / 底部
+    // MARK: - 常驻控制层 / 装饰层
 
-    private var chrome: some View {
+    /// 控制层：**始终挂载**（不随 `showChrome` 卸载），只在视觉上淡一点。
+    ///
+    /// 关闭 / 页码·缩放 / 收藏 / 上一张 / 下一张 全在这里 ——
+    /// 加载中、失败（坏图）、成功三种状态下都点得到。
+    private var persistentControls: some View {
         VStack(spacing: 0) {
             topBar
             Spacer(minLength: 0)
             if images.count > 1 {
                 arrowRow
             }
+        }
+        .padding(.bottom, 6)
+    }
+
+    /// 纯装饰：底部手势提示（`allowsHitTesting(false)`，不挡控制层和重试按钮）。
+    /// 顶部渐变已经挂在常驻的 `topBar` 上，这里不再重复一层。
+    private var infoChrome: some View {
+        VStack(spacing: 0) {
+            Spacer(minLength: 0)
             if !images.isEmpty {
                 Text(hintText)
                     .font(.caption2)
                     .foregroundStyle(.white.opacity(0.7))
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 16)
-                    .padding(.bottom, 10)
+                    // 有箭头时让开箭头那一行
+                    .padding(.bottom, images.count > 1 ? 62 : 12)
             }
         }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    /// 控制按钮的圆底：工具栏淡出时仍留半透明底，黑底/黑图上也能看清、点到
+    private var controlFill: Color {
+        Color.black.opacity(showChrome ? 0.45 : 0.3)
     }
 
     private var hintText: String {
@@ -208,7 +246,7 @@ public struct ImageViewerView: View {
                     .font(.system(size: 16, weight: .bold))
                     .foregroundStyle(.white)
                     .frame(width: 40, height: 40)
-                    .background(Circle().fill(Color.black.opacity(0.45)))
+                    .background(Circle().fill(controlFill))
             }
             .buttonStyle(.plain)
             .accessibilityLabel("关闭")
@@ -225,7 +263,7 @@ public struct ImageViewerView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 5)
-            .background(Capsule().fill(Color.black.opacity(0.45)))
+            .background(Capsule().fill(controlFill))
 
             Spacer(minLength: 0)
 
@@ -236,7 +274,7 @@ public struct ImageViewerView: View {
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(isCurrentSaved ? Color.accentColor : Color.white)
                     .frame(width: 40, height: 40)
-                    .background(Circle().fill(Color.black.opacity(0.45)))
+                    .background(Circle().fill(controlFill))
             }
             .buttonStyle(.plain)
             .disabled(currentURL.isEmpty)
@@ -272,10 +310,10 @@ public struct ImageViewerView: View {
                 .font(.system(size: 20, weight: .semibold))
                 .foregroundStyle(.white)
                 .frame(width: 44, height: 44)
-                .background(Circle().fill(Color.black.opacity(0.4)))
+                .background(Circle().fill(controlFill))
         }
         .buttonStyle(.plain)
-        .opacity(enabled ? 1 : 0.3)
+        .opacity(enabled ? (showChrome ? 1 : 0.85) : 0.3)
         .disabled(!enabled)
         .accessibilityLabel(label)
     }
@@ -425,6 +463,10 @@ public struct ImageViewerView: View {
     }
 
     /// 加载当前图，然后**顺序**预取相邻各一张（无痕模式整段跳过）
+    ///
+    /// 1.3.0：预取与当前图**并行**启动（`async let`），不再等当前图加载成功 ——
+    /// 坏图 / 超时图也能立刻把相邻图提前拉好，用户滑过去就是现成的。
+    /// 两者都在 `.task(id: index)` 的子任务里，切页 / 关闭时一起取消。
     private func loadCurrent(force: Bool = false) async {
         guard images.indices.contains(index) else { return }
         if force {
@@ -432,16 +474,22 @@ public struct ImageViewerView: View {
         }
         resetZoom()
         let url = images[index]
-        await loader.load(url)
-        guard !Task.isCancelled else { return }
         // 无痕：不预取相邻图（直接读单例，避免调用方忘记注入环境对象时崩溃）
         let hidden = AppSettings.shared.incognito
-        guard !hidden else { return }
         var neighbors: [String] = []
-        if images.indices.contains(index + 1) { neighbors.append(images[index + 1]) }
-        if images.indices.contains(index - 1) { neighbors.append(images[index - 1]) }
-        if !neighbors.isEmpty {
-            await RemoteImageLoader.prefetch(neighbors, incognito: hidden)
+        if !hidden {
+            if images.indices.contains(index + 1) { neighbors.append(images[index + 1]) }
+            if images.indices.contains(index - 1) { neighbors.append(images[index - 1]) }
+        }
+        let maxPixel = RemoteImageLoader.viewerMaxPixel
+        if neighbors.isEmpty {
+            await loader.load(url, maxPixel: maxPixel)
+        } else {
+            async let prefetched: Void = RemoteImageLoader.prefetch(neighbors,
+                                                                   incognito: hidden,
+                                                                   maxPixel: maxPixel)
+            await loader.load(url, maxPixel: maxPixel)
+            await prefetched
         }
     }
 
